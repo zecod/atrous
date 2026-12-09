@@ -94,6 +94,22 @@ const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // Changes made outside Atrous (an editor's save, a commit in another app): looked
 // for this often, in repos the list shows, while the window is in front.
 const FALLBACK = 60000;
+// What in a repo's git folder moves what a row shows (branch, ahead/behind): HEAD (a worktree's
+// own under worktrees/), refs and packed-refs, config (an upstream). Not the index, objects or
+// logs, which every git command and every agent's edit write: watching those ran `git status`
+// back to back while agents worked in the repo.
+const REFS = /^(HEAD|packed-refs|config|refs\/.+|worktrees\/[^/]+\/HEAD)$/i;
+const slashed = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+export function refsMoved(repo, paths) {
+  const dir = slashed(repo);
+  return (paths ?? []).some((p) => {
+    const n = slashed(p);
+    const at = n.indexOf(dir); // (Windows reports \\?\C:\..., so not a prefix)
+    if (at < 0) return true;
+    const rel = n.slice(at + dir.length).replace(/^\//, "");
+    return !rel || REFS.test(rel); // the folder itself: anything may have changed
+  });
+}
 
 // The add-project dialog, for this computer (machine null) or another machine.
 export function addProject(machine) {
@@ -445,9 +461,9 @@ export default class Spaces extends View {
     cx.spawn(async (cx) => {
       try {
         while (this.watching.has(repo)) {
-          await watchFolder(repo);
+          const paths = await watchFolder(repo);
           const mine = JSON.stringify([null, repo]);
-          if (this.watching.has(repo)) this.refreshGit(Object.keys(this.git).filter((k) => this.git[k]?.repo === mine), cx);
+          if (this.watching.has(repo) && refsMoved(repo, paths)) this.refreshGit(Object.keys(this.git).filter((k) => this.git[k]?.repo === mine), cx);
         }
       } catch { this.watching.delete(repo); }
     });

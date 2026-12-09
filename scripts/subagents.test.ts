@@ -1,19 +1,35 @@
 // The sidebar's Claude Code subagent rows (fedra/home/mods/my-spaces/subagents.js): subagents and
 // in-process teammates run inside their Claude Code process, so after a /resume in a new process
-// the ones the old process left behind aren't running.
-import { test, expect, mock } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+// the ones the old process left behind aren't running. And speed.js's link from an agent's terminal
+// to its Claude Code session, which finds the folder they're in, and what wakes the sidebar's git.
+import { test, expect, mock, setSystemTime, afterAll } from "bun:test";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+// A home with ~/.claude/sessions (speed.js reads it at load).
+const HOME = mkdtempSync(join(tmpdir(), "atrous-home-")).replace(/\\/g, "/");
+mkdirSync(`${HOME}/.claude/sessions`, { recursive: true });
+afterAll(() => rmSync(HOME, { recursive: true, force: true }));
 let transcripts: any[] = [];
+let procs: number[][] = []; // [pid, ppid] of every process, for the process listing
+let listings = 0;
+let slow: Promise<void> | null = null; // a listing that takes a while (a busy Windows: seconds)
 mock.module("atrous", () => ({
   appHome: () => "",
-  home: () => "",
+  home: () => HOME,
   core: async () => ({ code: 1, stdout: "" }),
-  exec: async () => ({ code: 0, stdout: JSON.stringify({ files: transcripts }) }),
+  exec: async (cmd: string) => {
+    if (cmd !== "powershell.exe" && cmd !== "ps") return { code: 0, stdout: JSON.stringify({ files: transcripts }) };
+    listings++;
+    if (slow) await slow;
+    // Windows: pid ppid created-ms name; elsewhere: pid ppid elapsed-s name.
+    const created = (pid: number) => (cmd === "ps" ? 600 - pid : Date.now() - 600_000 + pid);
+    return { code: 0, stdout: procs.map(([pid, ppid]) => `${pid} ${ppid} ${created(pid)} ${pid === 100 ? "node" : "claude"}`).join("\n") };
+  },
 }));
 const SA = await import("../fedra/home/mods/my-spaces/subagents.js");
+const { claudeSession } = await import("../fedra/home/mods/my-spaces/speed.js");
 
 test("subagents of an earlier Claude Code process aren't running", async () => {
   const dir = mkdtempSync(join(tmpdir(), "atrous-subagents-")).replace(/\\/g, "/");
@@ -36,4 +52,73 @@ test("subagents of an earlier Claude Code process aren't running", async () => {
   const mate = SA.shown(dir, now, started)[0];
   expect([mate.teammate, mate.name, SA.teamColor(mate.color)]).toEqual([true, "idle", "#a371f7"]);
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("a Claude Code without a session file costs one process listing, not one per look", async () => {
+  // An agent team's teammate in its own pane: its holder (100) runs a claude (101) that never
+  // writes a session file. Another Claude Code (555) has one.
+  procs = [[100, 1], [101, 100], [555, 1]];
+  writeFileSync(`${HOME}/.claude/sessions/555.json`, JSON.stringify({ pid: 555, sessionId: "other", cwd: "/elsewhere" }));
+  const agent = { address: "t9", app: "claude" };
+  const term = { address: "t9", pid: 100, cwd: "/work", report: { app: "claude" } };
+  let now = Date.now();
+  const later = () => setSystemTime(new Date((now += 31_000))); // the sidebar looks again every 30 s
+  try {
+    expect(await claudeSession(agent, term)).toBe(null);
+    expect(listings).toBe(1);
+    later();
+    expect(await claudeSession(agent, term)).toBe(null);
+    later();
+    expect(await claudeSession(agent, term)).toBe(null);
+    expect(listings).toBe(1);
+    // A new session file (a Claude Code started there, or anywhere): it looks again.
+    procs.push([102, 100]);
+    writeFileSync(`${HOME}/.claude/sessions/102.json`, JSON.stringify({ pid: 102, sessionId: "s1", cwd: "/work", startedAt: 5 }));
+    later();
+    expect(await claudeSession(agent, term)).toEqual({ dir: `${HOME}/.claude/projects/-work/s1`, startedAt: 5 });
+    expect(listings).toBe(2);
+  } finally {
+    setSystemTime();
+  }
+});
+
+test("agents asked about while a slow process listing runs share it", async () => {
+  procs = [[200, 1], [201, 200], [300, 1], [301, 300]]; // two teammates' panes, no session files
+  let done = () => {};
+  slow = new Promise((resolve) => { done = resolve; });
+  let now = Date.now() + 120_000; // past the last test's listing
+  setSystemTime(new Date(now));
+  try {
+    const before = listings;
+    const a = claudeSession({ address: "t20", app: "claude" }, { address: "t20", pid: 200, cwd: "/work", report: { app: "claude" } });
+    await Bun.sleep(5);
+    setSystemTime(new Date((now += 8_000))); // still running 8 s later
+    const b = claudeSession({ address: "t30", app: "claude" }, { address: "t30", pid: 300, cwd: "/work", report: { app: "claude" } });
+    await Bun.sleep(5);
+    done();
+    expect([await a, await b]).toEqual([null, null]);
+    expect(listings - before).toBe(1);
+  } finally {
+    slow = null;
+    setSystemTime();
+  }
+});
+
+test("the sidebar asks git again when refs move, not when the index or objects do", () => {
+  // my-spaces/main.js imports the app's UI kit: only its refsMoved, from the source.
+  const src = readFileSync(new URL("../fedra/home/mods/my-spaces/main.js", import.meta.url), "utf8");
+  const code = src.slice(src.indexOf("const REFS"), src.indexOf("// The add-project dialog")).replace(/^export /gm, "");
+  const refsMoved = new Function(`${code}; return refsMoved;`)();
+  // Windows reports \\?\A:\Dev\app\.git\..., git names the folder A:/Dev/app/.git.
+  const win = "A:/Dev/app/.git";
+  const at = (rel: string) => `\\\\?\\A:\\Dev\\app\\.git${rel ? `\\${rel.replace(/\//g, "\\")}` : ""}`;
+  for (const rel of ["index", "index.lock", "objects/ab/cdef", "logs/HEAD", "FETCH_HEAD", "ORIG_HEAD", "worktrees/topic/index", "worktrees/topic/logs/HEAD"]) {
+    expect([rel, refsMoved(win, [at(rel)])]).toEqual([rel, false]);
+  }
+  for (const rel of ["HEAD", "refs/heads/main", "refs/remotes/origin/main", "packed-refs", "config", "worktrees/topic/HEAD", ""]) {
+    expect([rel, refsMoved(win, [at("index"), at(rel)])]).toEqual([rel, true]);
+  }
+  expect(refsMoved("/home/a/app/.git", ["/home/a/app/.git/index", "/home/a/app/.git/objects/pack/x.pack"])).toBe(false);
+  expect(refsMoved("/home/a/app/.git", ["/home/a/app/.git/refs/heads/topic"])).toBe(true);
+  expect(refsMoved("/home/a/app/.git", ["/elsewhere/file"])).toBe(true); // can't tell: look
 });
