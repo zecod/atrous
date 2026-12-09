@@ -320,7 +320,9 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
   if (account?.pending || !await valid(account)) account = { tool, id: "default" };
   const failed = new Map(), runId = randomUUID();
   let launchArgs = args, launchCwd = process.cwd(), session = null, generation = 0, stopped = false, pendingNotice = null;
-  let lastRun, peer = null, ownLabel = "";
+  // ownLabel null: unknown. A launcher that was killed (its terminal came back after the core or
+  // the computer restarted) can leave atrous.own-turn=idle behind, so the first poll writes it.
+  let lastRun, peer = null, ownLabel = null;
   const onSignal = signal => { stopped = true; if (lastRun?.child.exitCode === null) lastRun.child.kill(signal); };
   const onInterrupt = () => onSignal("SIGINT"), onTerminate = () => onSignal("SIGTERM");
   process.on("SIGINT", onInterrupt); process.on("SIGTERM", onTerminate);
@@ -399,9 +401,9 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
           if (typeof name === "string" && name && name !== peer && !exited) { peer = name; await label("atrous.peer", name); }
         }
         if (own) {
-          const now = await own().catch(() => ownLabel);
+          const now = await own().catch(() => ownLabel ?? "");
           if (now !== ownLabel && !exited) { ownLabel = now; await label("atrous.own-turn", now); }
-        }
+        } else if (ownLabel === null && !exited) { ownLabel = ""; await label("atrous.own-turn", ""); }
         if (reader) {
           const snapshot = await usage();
           const blocked = binding(tool, snapshot?.[`${tool}:${account.id}`]).blocked;

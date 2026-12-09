@@ -112,6 +112,10 @@ async function fixture(t, tool, mode = "handoff") {
     if (mode === "handoff") assert.equal(peers.includes("atrous.peer=fixture-peer-2"), true);
     assert.equal(peers.at(-1), "atrous.peer=");
   } else assert.equal(labels.some(l => l?.startsWith("atrous.peer=")), false);
+  // A launcher killed with its terminal can leave a lead's atrous.own-turn=idle behind: the next
+  // one in that terminal writes the label once, even without an agent team.
+  assert.equal(labels.filter(l => l?.startsWith("atrous.own-turn=")).length, 1);
+  assert.equal(labels.find(l => l?.startsWith("atrous.own-turn=")), "atrous.own-turn=");
   if (mode === "handoff") {
     const starts = rows.filter(r => r.type === "start");
     assert.equal(starts.length, 2); assert.equal(keys, 1);
