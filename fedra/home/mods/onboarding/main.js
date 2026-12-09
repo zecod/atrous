@@ -6,9 +6,8 @@
 //               the missing ones, and the YOLO switch (programs.json `run` flags; on by default)
 //   3 Accounts  Claude Code / Codex logins (accounts/state.json and the login files, read only);
 //               "Add account" opens Settings > Accounts, whose sign-in flow does the rest
-//   4 Browser   the atrous-browser skill, for agents inside Atrous only (Claude Code: per launch from
-//               accounts/launch.mjs; Codex: linked into ~/.codex/skills by its install.mjs), Import
-//               from Chrome (the Browser panel's own import), Settings > Skills
+//   4 Browser   Import from Chrome (the Browser panel's own import), Settings > Skills. Agents test
+//               pages with Playwright: the atrous-browser skill is retired (accounts/launch.mjs)
 //   5 Look      appearance, themes (app.theme, live), and the sidebar wide or as a rail
 //   6 Project   Open a folder (pickFolder -> a new space on the project start screen), Clone from
 //               Git (the add-project dialog, on its clone form)
@@ -19,7 +18,7 @@
 // Open it: `mod.open onboarding` or `app.welcome`. Props: { step?: "welcome" | "agents" |
 // "accounts" | "browser" | "look" | "project" | "done" }. While it's open, `onboarding.<command>`
 // (keys.json, `atrous do`): open (back to the start), step:<id or 1-7>, next, back, skip, finish,
-// yolo:on|off, skill:on|off, theme:<name>, appearance:system|light|dark, sidebar:wide|rail,
+// yolo:on|off, theme:<name>, appearance:system|light|dark, sidebar:wide|rail,
 // folder (the folder picker), clone, import (Import from Chrome), accounts, skills.
 // Render reads only live data and what tasks loaded; files, programs and agents load in tasks.
 
@@ -28,7 +27,7 @@ import { v_flex, h_flex, Scrollbar } from "gpui-base";
 import { run, theme, themes, settings, shared, setShared, props, closeOverlay, openOverlay, nextCommand, pickFolder, spaces, layout, layouts, keys, window } from "atrous";
 import {
   readMigration, migrationParts, joinAnd, findAgents, installCommand, readPrograms, yoloState, setYolo,
-  readAccounts, TOOLS, skillStatus, linkSkill, readAppearance, writeAppearance, keysFor,
+  readAccounts, TOOLS, readAppearance, writeAppearance, keysFor,
 } from "./data.js";
 
 const VERSION = 1;
@@ -109,9 +108,6 @@ export default class Onboarding extends View {
     this.yolo = null; // "on" | "off" | "mixed", from programs.json
     this.yoloBusy = false;
     this.yoloError = null;
-    this.skill = null;
-    this.skillBusy = false;
-    this.skillError = null;
     this.copied = null;
     this.appearance = undefined; // settings.json's, once read (null: the system's)
     this.spacesBefore = null; // space ids when the project step showed (a new one = opened)
@@ -126,10 +122,6 @@ export default class Onboarding extends View {
       this.appearance = await readAppearance();
       cx.notify();
       this.accounts = await readAccounts();
-      cx.notify();
-    });
-    cx.spawn(async (cx) => {
-      this.skill = await skillStatus().catch(() => null);
       cx.notify();
     });
     // knownAgents asks a shell: start early so the Agents step is ready when it shows.
@@ -206,12 +198,6 @@ export default class Onboarding extends View {
         cx.notify();
       });
     }
-    if (id === "browser") {
-      cx.spawn(async (cx) => {
-        this.skill = await skillStatus().catch(() => this.skill);
-        cx.notify();
-      });
-    }
     if (id === "project" && !this.spacesBefore) this.spacesBefore = new Set(spaces().map((s) => s.id));
     if (id === "look") this.loadThemes();
   }
@@ -274,7 +260,6 @@ export default class Onboarding extends View {
     else if (name === "skip") this.finish("skipped");
     else if (name === "finish") this.finish("finished");
     else if (name === "yolo") this.toggleYolo(arg !== "off", cx);
-    else if (name === "skill") this.toggleSkill(arg !== "off", cx);
     else if (name === "theme" && arg) this.pickTheme(themes().find((x) => x.name === arg), cx);
     else if (name === "appearance") this.setAppearance(arg === "light" || arg === "dark" ? arg : null, cx);
     else if (name === "sidebar") this.setSidebar(arg === "rail", cx);
@@ -312,25 +297,6 @@ export default class Onboarding extends View {
     });
   }
 
-  toggleSkill(on, cx) {
-    const s = this.skill;
-    if (this.skillBusy || !s?.shipped || !Object.values(s.tools ?? {}).some((x) => x.installed)) return;
-    this.skillBusy = true;
-    this.skillError = null;
-    cx.notify();
-    cx.spawn(async (cx) => {
-      try {
-        await linkSkill(s.install, on);
-        // The brand mod links it again at start when it's missing; this says the person chose.
-        setShared("atrous-browser.link", on);
-      } catch (e) {
-        this.skillError = `Couldn't ${on ? "link" : "unlink"} it: ${String(e?.message ?? e)}`;
-      }
-      this.skill = await skillStatus().catch(() => s);
-      this.skillBusy = false;
-      cx.notify();
-    });
-  }
 
   openSettings(section) {
     openOverlay({ mod: "my-settings", kind: "dialog", width: 960, height: 660, props: { section } });
@@ -967,29 +933,10 @@ export default class Onboarding extends View {
 
   // ---- 4 Browser & skills ----
 
-  skillRow(t) {
-    const s = this.skill;
-    const tools = s?.tools ?? {};
-    const present = ["claude", "codex"].filter((k) => tools[k]?.installed);
-    const linked = present.filter((k) => tools[k]?.linked);
-    const on = present.length > 0 && linked.length === present.length;
-    const names = (ks) => joinAnd(ks.map((k) => TOOLS[k].name));
-    const status = this.skillError
-      ?? (!s ? "Checking…"
-        : !s.shipped ? "The atrous-browser skill isn't in this home yet."
-        : !present.length ? "Claude Code and Codex aren't set up on this computer yet."
-        : on ? `${names(linked)} can use it when they run in Atrous.`
-        : linked.length ? `Only ${names(linked)} can use it now.`
-        : `Off: ${names(present)} won't see it.`);
-    const control = this.skillBusy
-      ? svg(I("spinner")).size(13).text_color(t.muted).spin(900)
-      : this.toggle(t, "onb-skill", on, (_e, cx) => this.toggleSkill(!on, cx), !s?.shipped || !present.length);
-    return this.row(t, "Give the skill to Claude Code and Codex in Atrous", status, control, true, this.skillError ? t.blocked : t.dim);
-  }
 
   browserPage(t) {
     const canImport = pathTo(layout(), "browser").length > 0;
-    const rows = [this.skillRow(t)];
+    const rows = [];
     if (canImport)
       rows.push(this.row(t, "Import from Chrome", "Bookmarks, history and saved logins. Optional.", this.button(t, "onb-import", "Import…", (_e, cx) => this.importChrome(cx), "download")));
     rows.push(this.row(t, "Find more skills", "Settings › Skills searches skills.sh for more.", this.button(t, "onb-skills", "Open Skills", () => this.openSettings("skills"), "sparkles")));
@@ -1005,13 +952,13 @@ export default class Onboarding extends View {
               .flex_1()
               .min_w(0)
               .gap(6)
-              .child(div().text_size(20).font_semibold().text_color(t.foreground).child("Agents can use the browser"))
+              .child(div().text_size(20).font_semibold().text_color(t.foreground).child("A browser beside your terminals"))
               .child(
                 div()
                   .text_size(13)
                   .line_height("20px")
                   .text_color(t.muted)
-                  .child("The Browser panel is a real Chrome you share with your agents. With the atrous-browser skill they open pages, click and type, read the console and network, and take screenshots while you watch."),
+                  .child("The Browser panel is a real Chrome beside your terminals. Bring your bookmarks and logins over from Chrome; agents test pages with Playwright."),
               ),
           ),
       )

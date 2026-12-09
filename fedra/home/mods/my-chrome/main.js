@@ -8,8 +8,9 @@ import * as fs from "fs/promises";
 
 const slash = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
 
-// The agent skills Fedra ships (skills/<name> in the app home): atrous-browser (drive the
-// Browser panel) and atrous-agents (talk to another agent by its Atrous ID with atc). Only agents
+// The agent skills Fedra ships (skills/<name> in the app home): atrous-agents (talk to another
+// agent by its Atrous ID with atc); atrous-browser (drive the Browser panel) is retired, agents
+// use Playwright: its links are taken away and never made again (RETIRED). Only agents
 // running inside Atrous get them. Claude Code: Atrous's account launcher gives each one it starts
 // the skills as a plugin for that session (accounts/launch.mjs, --plugin-dir), nothing in
 // ~/.claude/skills. Codex can't take a skill for one launch: a link in ~/.codex/skills, and the
@@ -17,9 +18,9 @@ const slash = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
 // in the Fedra layout): when Codex lacks the link (or it's broken), or an older Atrous's link is
 // still in ~/.claude/skills, that skill's own install.mjs sets it right. It touches only these
 // skills' links, never another app's skills. Each can be switched off with shared
-// "<name>.link": false (the onboarding's Browser step does it for atrous-browser); the launcher
-// leaves a switched-off one out too.
+// "<name>.link": false; the launcher leaves a switched-off or retired one out too.
 const SKILLS = ["atrous-browser", "atrous-agents"];
+const RETIRED = new Set(["atrous-browser"]); // as accounts/launch.mjs RETIRED_SKILLS
 async function linkSkill(name) {
   const skill = `${slash(appHome())}/skills/${name}`;
   if (!(await readTextFile(`${skill}/install.mjs`).catch(() => null))) return; // not shipped here
@@ -28,9 +29,9 @@ async function linkSkill(name) {
   if (slash(appHome()).toLowerCase() !== `${h}/.config/atrous`.toLowerCase()) return;
   const shows = (dir) => readTextFile(`${h}/${dir}/skills/${name}/SKILL.md`).then(Boolean, () => false);
   const codex = await fs.readdir(`${h}/.codex`).then(() => true, () => false);
-  // Switched off in the onboarding (or Settings): stays off.
-  const want = shared(`${name}.link`) !== false;
-  const due = (await shows(".claude")) || (want && codex && !(await shows(".codex")));
+  // Switched off in the onboarding (or Settings), or retired: stays off, its Codex link too.
+  const want = !RETIRED.has(name) && shared(`${name}.link`) !== false;
+  const due = (await shows(".claude")) || (codex && want !== (await shows(".codex")));
   if (due) await exec("node", want ? [`${skill}/install.mjs`] : [`${skill}/install.mjs`, "--remove"]).catch(() => null);
 }
 

@@ -33,7 +33,7 @@ The installer copies Fedra's layout, mods, account launchers and agent skills in
 **Tabs and panels**
 - **Tab titles:** tabs show the agent's session title instead of "Claude Code".
 - **Files panel:** fast folder listing, git colors (M/U/A/D, passed up to folders), Markdown preview/raw tabs, and it widens when you open a file.
-- **Browser panel:** a real Chrome you and your agents share (CDP at `127.0.0.1:9733`). It has tabs, an element picker (copies the HTML), notes on elements you can send to a new or running agent, a debug drawer (console, network, elements), and an import from Chrome. Agents drive it with the `atrous-browser` skill, which Fedra links into `~/.claude/skills` and `~/.codex/skills` when Atrous starts.
+- **Browser panel:** a real Chrome you and your agents share (CDP at `127.0.0.1:9733`). It has tabs, an element picker (copies the HTML), notes on elements you can send to a new or running agent, a debug drawer (console, network, elements), and an import from Chrome. Agents test web pages with Playwright: the `atrous-browser` skill that let them drive this panel is retired, and Atrous removes its old links.
 - **Quick terminal:** **Ctrl+`** opens VS Code-style terminals under the agents, one set per project, with tabs and **+**.
 
 **Settings**
@@ -62,4 +62,4 @@ Fedra was built and tested on Windows 11. On macOS and Linux:
 - `layouts/fedra.json`, `layouts/fedra.svg`: the window
 - `mods/*`: the panels (personal copies of the stock mods start with `my-`)
 - `accounts/`: launchers that start Claude Code or Codex under the chosen account, and `profile.mjs`, which makes, syncs, removes and migrates account folders
-- `skills/atrous-browser/`: the agent skill for the Browser panel (`bp`)
+- `skills/atrous-browser/`: the retired agent skill for the Browser panel (`bp`), kept so its `install.mjs` can remove old links

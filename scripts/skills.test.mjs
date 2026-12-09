@@ -8,10 +8,12 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { claudePlugin } from "../fedra/home/accounts/launch.mjs";
+import { claudePlugin, RETIRED_SKILLS } from "../fedra/home/accounts/launch.mjs";
 
 const REPO = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const SKILLS = ["atrous-browser", "atrous-agents"];
+// Shipped but given to no agent (atrous-browser: agents use Playwright).
+const LINKED = SKILLS.filter((name) => !RETIRED_SKILLS.has(name));
 const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), "atrous-skills-"));
 
 // A home with the shipped skills (folders with a SKILL.md, like the app writes them).
@@ -27,25 +29,31 @@ function home() {
 test("a Claude Code in Atrous gets the skills as a plugin for its session, others don't", async () => {
   const h = home();
   assert.equal(await claudePlugin({ home: h, env: {} }), null, "outside Atrous: nothing");
+  // An older launch linked the retired atrous-browser: the next one takes that link away.
+  const old = path.join(h, "data", "claude-plugin", "skills");
+  fs.mkdirSync(old, { recursive: true });
+  fs.symlinkSync(path.join(h, "skills", "atrous-browser"), path.join(old, "atrous-browser"), process.platform === "win32" ? "junction" : "dir");
   const root = await claudePlugin({ home: h, env: { ATC_TERMINAL_ID: "t1" } });
   assert.equal(root, path.join(h, "data", "claude-plugin"));
   assert.equal(JSON.parse(fs.readFileSync(path.join(root, ".claude-plugin", "plugin.json"), "utf8")).name, "atrous");
-  for (const name of SKILLS) {
+  assert.deepEqual(fs.readdirSync(path.join(root, "skills")), LINKED, "the retired skill is gone");
+  assert.ok(fs.existsSync(path.join(h, "skills", "atrous-browser", "SKILL.md")), "never what the link pointed to");
+  for (const name of LINKED) {
     assert.ok(fs.lstatSync(path.join(root, "skills", name)).isSymbolicLink(), `${name}: a link`);
     assert.match(fs.readFileSync(path.join(root, "skills", name, "SKILL.md"), "utf8"), new RegExp(`name: ${name}`));
   }
   // Again (another launch): kept as it is. Switched off by the person: left out.
   assert.equal(await claudePlugin({ home: h, env: { ATC_TERMINAL_ID: "t2" } }), root);
-  fs.writeFileSync(path.join(h, "shared.json"), JSON.stringify({ "atrous-browser.link": false }));
+  fs.writeFileSync(path.join(h, "shared.json"), JSON.stringify({ "atrous-browser.link": true }));
   await claudePlugin({ home: h, env: { ATC_TERMINAL_ID: "t3" } });
-  assert.deepEqual(fs.readdirSync(path.join(root, "skills")), ["atrous-agents"]);
+  assert.deepEqual(fs.readdirSync(path.join(root, "skills")), ["atrous-agents"], "retired even when switched on");
   fs.writeFileSync(path.join(h, "shared.json"), JSON.stringify({ "atrous-browser.link": false, "atrous-agents.link": false }));
   assert.equal(await claudePlugin({ home: h, env: { ATC_TERMINAL_ID: "t4" } }), null);
   // Several launches at once all end up with the links.
   fs.writeFileSync(path.join(h, "shared.json"), "{}");
   fs.rmSync(path.join(h, "data"), { recursive: true, force: true });
   await Promise.all([1, 2, 3, 4].map((n) => claudePlugin({ home: h, env: { ATC_TERMINAL_ID: `t${n}` } })));
-  assert.deepEqual(fs.readdirSync(path.join(root, "skills")).sort(), [...SKILLS].sort());
+  assert.deepEqual(fs.readdirSync(path.join(root, "skills")).sort(), [...LINKED].sort());
   fs.rmSync(h, { recursive: true, force: true });
 });
 

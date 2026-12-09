@@ -161,8 +161,12 @@ const sameDir = (a, b, platform) => {
   return platform === "win32" ? n(a).toLowerCase() === n(b).toLowerCase() : n(a) === n(b);
 };
 
+/** Shipped skills no agent gets any more: still in <home>/skills so their install.mjs can take
+ * old links away (my-chrome). atrous-browser: agents test pages with Playwright instead. */
+export const RETIRED_SKILLS = new Set(["atrous-browser"]);
+
 /**
- * Fedra's agent skills (<home>/skills: atrous-browser, atrous-agents) for a Claude Code started
+ * Fedra's agent skills (<home>/skills: atrous-agents) for a Claude Code started
  * inside Atrous, as a plugin for that session only (--plugin-dir): a Claude Code in any other
  * terminal (Ghostty, iTerm, VS Code) never sees them, and nothing goes in ~/.claude/skills.
  * <home>/data/claude-plugin is that plugin: its manifest, and a link (junction on Windows) per
@@ -176,12 +180,12 @@ export async function claudePlugin({ home, env, platform = process.platform }) {
   catch { return null; }
   const shared = await readJson(path.join(home, "shared.json")) ?? {};
   const want = [];
-  for (const name of names) if (shared[`${name}.link`] !== false && await exists(path.join(shipped, name, "SKILL.md"))) want.push(name);
+  for (const name of names) if (!RETIRED_SKILLS.has(name) && shared[`${name}.link`] !== false && await exists(path.join(shipped, name, "SKILL.md"))) want.push(name);
   if (!want.length) return null;
   const root = path.join(home, "data", "claude-plugin"), skills = path.join(root, "skills");
   await fs.mkdir(path.join(root, ".claude-plugin"), { recursive: true });
   await fs.mkdir(skills, { recursive: true });
-  const manifest = JSON.stringify({ name: "atrous", description: "Atrous's skills for the agents it runs: its Browser panel, and other agents by their Atrous ID.", author: { name: "Atrous" } }, null, 2);
+  const manifest = JSON.stringify({ name: "atrous", description: "Atrous's skills for the agents it runs: reaching other agents by their Atrous ID.", author: { name: "Atrous" } }, null, 2);
   const file = path.join(root, ".claude-plugin", "plugin.json");
   if (await fs.readFile(file, "utf8").catch(() => null) !== manifest) await fs.writeFile(file, manifest);
   for (const name of new Set([...want, ...await fs.readdir(skills).catch(() => [])])) {
