@@ -4,25 +4,44 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { binding, chooseAccount, quotaMessage, codexRecord, claudeRecord, claudeQuotaRecord, resumeArgs, CONTINUE, FRESH_MS } from "../fedra/home/accounts/handoff.mjs";
-import { supervise, codexSession, invocation } from "../fedra/home/accounts/launch.mjs";
+import { supervise, codexSession, invocation, exactResume } from "../fedra/home/accounts/launch.mjs";
 const id = "019a0000-0000-7000-8000-000000000001";
 const now = Date.now();
 const state = () => ({ active: { codex: "paid" }, auto: { enabled: true, resume: true, threshold: 95 }, accounts: ["paid", "free", "third"].map(id => ({ tool: "codex", id })) });
 const entry = pct => ({ login: "in", at: now, rows: [{ pct, resets: now + 3600_000 }] });
 
-test("available account requires fresh verified usage and enabled resume", () => {
+test("available account requires a logged-in account with room and enabled resume", () => {
   const s = state(), usage = { "codex:free": entry(20), "codex:third": entry(30) };
   assert.equal(chooseAccount(s, usage, "codex", "paid", new Map(), "", now).id, "free");
   s.active.codex = "third";
   assert.equal(chooseAccount(s, usage, "codex", "paid", new Map(), "", now).id, "third");
-  for (const bad of [{ stale: true }, { error: true }, { login: "out" }, { at: now - FRESH_MS - 1 }, { rows: [] }, { rows: [{ pct: null }] }, { rows: [{ pct: 100 }] }, { blocked: true }]) {
+  for (const bad of [{ error: true }, { login: "out" }, { login: "expired" }, { rows: [{ pct: null }] }, { rows: [{ pct: 100 }] }, { blocked: true }, { stale: true, rows: [{ pct: 100, resets: now + 3600_000 }] }]) {
     assert.equal(chooseAccount(state(), { "codex:free": { ...entry(20), ...bad } }, "codex", "paid", new Map(), "", now), null);
   }
   for (const key of ["enabled", "resume"]) { const off = state(); off.auto[key] = false; assert.equal(chooseAccount(off, usage, "codex", "paid"), null); }
   const pending = state(); pending.accounts[1].pending = true;
   assert.equal(chooseAccount(pending, { "codex:free": entry(0) }, "codex", "paid"), null);
+});
+
+// The usage card switches new agents to an account whose numbers are old (nobody ran on it since
+// its token expired, so it can't be asked) or not read yet; a running agent at its quota must be
+// able to go there too, or it stays on the exhausted account while the card says "switched".
+test("a handoff goes where the usage card would switch: fresh numbers first, then older ones, then unmeasured", () => {
+  const old = { ...entry(20), at: now - 3 * 3600_000, stale: true };
+  const unmeasured = { login: "in", rows: [], at: null };
+  const pick = usage => chooseAccount(state(), usage, "codex", "paid", new Map(), "", now)?.id ?? null;
+  assert.equal(pick({ "codex:free": old, "codex:third": entry(30) }), "third");
+  assert.equal(pick({ "codex:free": old }), "free");
+  assert.equal(pick({ "codex:free": unmeasured, "codex:third": old }), "third");
+  assert.equal(pick({ "codex:free": unmeasured }), "free");
+  // A window that reset since those numbers were read is empty again.
+  assert.equal(pick({ "codex:free": { login: "in", at: now - 6 * 3600_000, stale: true, rows: [{ pct: 100, resets: now - 1000 }] } }), "free");
+  // An account that failed this run comes back only after a verified reset, measured or not.
+  const failed = new Map([["free", { resets: null }]]);
+  assert.equal(chooseAccount(state(), { "codex:free": old }, "codex", "paid", failed, "", now), null);
+  assert.equal(chooseAccount(state(), { "codex:free": unmeasured }, "codex", "paid", failed, "", now), null);
 });
 
 test("monthly limits bind; failed accounts cannot ping-pong before verified reset", () => {
@@ -66,9 +85,120 @@ test("exact resume preserves permission/model argv without replaying original pr
   assert.deepEqual(invocation("codex", "/npm/codex.ps1", [prompt], "win32").args, [prompt]);
 });
 
+test("a lost agent comes back on its own conversation, not the folder's newest", () => {
+  // atrous.resume as the app writes it (src/window.rs agent_argv): Windows, macOS/Linux, another machine.
+  const ps = ["powershell.exe", "-NoExit", "-Command", "& 'C:\\Users\\me\\.config\\atrous\\accounts\\claude.ps1' '--dangerously-skip-permissions' '--continue'"];
+  assert.deepEqual(exactResume(ps, "claude", id), [...ps.slice(0, 3), `& 'C:\\Users\\me\\.config\\atrous\\accounts\\claude.ps1' '--dangerously-skip-permissions' '--resume' '${id}'`]);
+  const sh = ["/bin/zsh", "-lic", "\"$@\"; exec \"$0\" -li", "/bin/zsh", "/home/me/.config/atrous/accounts/claude.sh", "--continue"];
+  assert.deepEqual(exactResume(sh, "claude", id), [...sh.slice(0, 5), "--resume", id]);
+  const codex = ["powershell.exe", "-NoExit", "-Command", "& 'C:\\a\\codex.ps1' 'resume' '--last'"];
+  assert.deepEqual(exactResume(codex, "codex", id), [...codex.slice(0, 3), `& 'C:\\a\\codex.ps1' 'resume' '${id}'`]);
+  assert.deepEqual(exactResume(["sh", "-ic", "x", "sh", "codex.sh", "resume", "--last"], "codex", id), ["sh", "-ic", "x", "sh", "codex.sh", "resume", id]);
+  // Nothing it knows how to change, or no session: left as it is.
+  assert.equal(exactResume(["claude.sh"], "claude", id), null);
+  assert.equal(exactResume(ps, "claude", "not-a-session"), null);
+});
+
 test("shared account normalization copies remain identical", async () => {
   const files = await Promise.all(["accounts", "usage-card", "my-settings"].map(mod => fs.readFile(new URL(`../fedra/home/mods/${mod}/accounts-core.js`, import.meta.url), "utf8")));
   assert.equal(files[0], files[1]); assert.equal(files[0], files[2]);
+});
+
+// mods/*/accounts-core.js with the app's file API as src/mod_files.rs has it: writeTextFile(path,
+// text, expected) replaces only the text it is given (null or nothing: creates a new file).
+const HOME = "/home/me/.config/atrous";
+async function accountsCore(files = new Map()) {
+  const src = await fs.readFile(new URL("../fedra/home/mods/usage-card/accounts-core.js", import.meta.url), "utf8");
+  const body = src.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
+  const names = [...body.matchAll(/^(?:async )?(?:function|const|let) (\w+)/gm)].map(m => m[1]);
+  const shared = new Map();
+  const host = {
+    readTextFile: async file => files.get(file) ?? null,
+    writeTextFile: async (file, text, expected) => {
+      if ((files.get(file) ?? null) !== (expected ?? null)) throw new Error("The file changed outside Atrous.");
+      files.set(file, text); return null;
+    },
+    appHome: () => HOME, home: () => "/home/me", shared: k => shared.get(k), setShared: (k, v) => shared.set(k, v),
+    run: () => {}, exec: async () => ({ code: 0, stdout: "", stderr: "" }), window: () => ({ platform: "linux" }),
+  };
+  const make = new Function(...Object.keys(host), `${body}\nreturn { ${names.join(", ")} };`);
+  return make(...Object.values(host));
+}
+
+test("the usage snapshot the launchers read follows every pass, not only the first", async () => {
+  // It was written as a new file each time: once it existed, every later write was refused, so
+  // launchers saw numbers from the first pass forever and never found an account to resume on.
+  const files = new Map(), core = await accountsCore(files), file = `${HOME}/accounts/usage.json`;
+  const pass = pct => ({ "claude:default": { login: "in", who: "me@example.com", plan: "Max", rows: [{ kind: "week", label: "Week", pct }], at: now + pct, next: 1, fetching: false } });
+  assert.equal(await core.saveUsageSnapshot(pass(10)), true);
+  assert.equal(await core.saveUsageSnapshot(pass(97)), true);
+  const saved = JSON.parse(files.get(file))["claude:default"];
+  assert.equal(saved.rows[0].pct, 97); assert.equal(saved.at, now + 97);
+  // Only what launchers need: no schedule, no plan; never a credential.
+  assert.deepEqual(Object.keys(saved).sort(), ["at", "blocked", "error", "login", "rows", "stale"]);
+  const card = await fs.readFile(new URL("../fedra/home/mods/usage-card/main.js", import.meta.url), "utf8");
+  assert.doesNotMatch(card, /writeTextFile\([^\n]*usage\.json/);
+  assert.match(card, /saveUsageSnapshot\(/);
+});
+
+test("a reconnected account's numbers are asked at once, and only a new login ends a sign-in", async () => {
+  const core = await accountsCore(), t = Date.now();
+  // The service refused the login (401): no numbers, asked again in 5 minutes. Settings offers
+  // Reconnect for it, the main account included.
+  const refused = { login: "in", who: "me@example.com", stamp: 111, rows: [], at: null, error: "Login expired", denied: true, http: t, next: t + 300_000 };
+  assert.equal(core.needsLogin("in", refused), true);
+  assert.equal(core.needsLogin("expired", {}), true);
+  assert.equal(core.needsLogin("in", { rows: [{ pct: 1 }] }), false);
+  // Same login still on disk: wait for its turn (the endpoint rate-limits).
+  assert.equal(core.beforeFetch(refused, { state: "in", stamp: 111, fresh: true }, "me@example.com", { tool: "claude", now: t }).due, false);
+  // Logged in again (a new token): asked now, and no longer refused.
+  const again = core.beforeFetch(refused, { state: "in", stamp: 222, fresh: true }, "me@example.com", { tool: "claude", now: t });
+  assert.equal(again.due, true); assert.equal(again.entry.denied, false);
+  // An idle account's numbers (its token expired) are asked as soon as something renews it.
+  const idle = { login: "in", who: "me@example.com", stamp: 1, rows: [{ pct: 40 }], at: t - 6 * 3600_000, stale: "not updated", next: t + 60_000 };
+  assert.equal(core.beforeFetch(idle, { state: "in", stamp: 2, fresh: true }, "me@example.com", { tool: "claude", now: t }).due, true);
+  // Another identity in that folder: the old numbers go.
+  const other = core.beforeFetch(idle, { state: "in", stamp: 1 }, "other@example.com", { tool: "claude", now: t });
+  assert.equal(other.entry.rows, undefined); assert.equal(other.entry.at, undefined); assert.equal(other.due, true);
+  // "Log in again" while the old login still looks valid: not signed in until a new one lands.
+  assert.equal(core.newLogin({ state: "in", stamp: 111 }, 111, false), false);
+  assert.equal(core.newLogin({ state: "in", stamp: 222 }, 111, false), true);
+  assert.equal(core.newLogin({ state: "in", stamp: 111 }, null, true), true, "a new account: its first login");
+  // A window that reset since its numbers were read shows empty; old numbers show their age.
+  assert.equal(core.nowPct({ pct: 100, resets: t - 1 }), 0);
+  assert.equal(core.nowPct({ pct: 80, resets: t + 60_000 }), 80);
+  assert.equal(core.staleness({ at: t - 3 * 3600_000, stale: "not updated" }), "3h ago");
+  assert.equal(core.staleness({ at: t - 60_000 }), null);
+  // The sign-in dialog and Settings use it (they took any login on disk as the new one).
+  for (const mod of ["accounts/main.js", "my-settings/accounts.js"]) {
+    assert.match(await fs.readFile(new URL(`../fedra/home/mods/${mod}`, import.meta.url), "utf8"), /newLogin\(/, mod);
+  }
+});
+
+test("Reconnect on the main account leaves its config folder; an added account's login lands in its folder", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-login-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const bin = path.join(root, "bin"), out = path.join(root, "seen.txt"), dir = path.join(root, "account with space");
+  await fs.mkdir(bin); await fs.mkdir(dir);
+  await fs.writeFile(path.join(dir, ".atrous-account.json"), "{}");
+  // A `claude` that says which config folder it was given.
+  const win = process.platform === "win32";
+  if (win) await fs.writeFile(path.join(bin, "claude.cmd"), `@echo [%CLAUDE_CONFIG_DIR%] %*>> "${out}"\r\n@exit /b 0\r\n`);
+  else await fs.writeFile(path.join(bin, "claude"), `#!/bin/sh\necho "[$CLAUDE_CONFIG_DIR] $*" >> '${out}'\n`, { mode: 0o755 });
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) if (key.toLowerCase() === "path" || key === "CLAUDE_CONFIG_DIR") delete env[key];
+  env.PATH = bin + path.delimiter + process.env.PATH;
+  const script = file => fileURLToPath(new URL(`../fedra/home/accounts/${file}`, import.meta.url));
+  const login = folder => win
+    ? spawnSync("powershell.exe", ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script("login.ps1"), "claude", folder], { env, encoding: "utf8", windowsHide: true })
+    : spawnSync("sh", [script("login.sh"), "claude", folder], { env, encoding: "utf8" });
+  const main = login("default");
+  assert.equal(main.status, 0, main.stdout + main.stderr); assert.match(main.stdout, /atrous-login: ok/);
+  const added = login(dir);
+  assert.equal(added.status, 0, added.stdout + added.stderr);
+  assert.equal(login(path.join(root, "nowhere")).status, 1);
+  const seen = (await fs.readFile(out, "utf8")).trim().split(/\r?\n/);
+  assert.deepEqual(seen, ["[] auth login", "[] auth status --json", `[${dir}] auth login`, `[${dir}] auth status --json`]);
 });
 
 test("Windows custom cmd launchers retain the original shell fallback", { skip: process.platform !== "win32" }, async t => {
@@ -86,23 +216,61 @@ test("Windows custom cmd launchers retain the original shell fallback", { skip: 
   assert.match(result.stdout, /fixture-custom-launcher/);
 });
 
+test("refreshing an account's copies survives a file held open for a moment (antivirus, an editor)", { skip: process.platform !== "win32", timeout: 30_000 }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-sync-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const home = path.join(root, "home"), accounts = path.join(root, "accounts");
+  await fs.mkdir(path.join(home, ".claude", "projects"), { recursive: true });
+  await fs.mkdir(path.join(home, ".claude", "sessions"), { recursive: true });
+  await fs.mkdir(accounts);
+  await fs.writeFile(path.join(home, ".claude", "settings.json"), JSON.stringify({ model: "opus" }));
+  await fs.copyFile(new URL("../fedra/home/accounts/profile.mjs", import.meta.url), path.join(accounts, "profile.mjs"));
+  const env = { ...process.env, USERPROFILE: home, HOME: home };
+  const profile = (...args) => spawnSync(process.execPath, [path.join(accounts, "profile.mjs"), ...args], { env, encoding: "utf8", windowsHide: true });
+  assert.equal(profile("create", "claude", "acc").status, 0);
+  const dir = path.join(accounts, "claude", "acc"), copy = path.join(dir, "settings.json");
+  await fs.writeFile(path.join(home, ".claude", "settings.json"), JSON.stringify({ model: "sonnet" }));
+  await fs.utimes(path.join(home, ".claude", "settings.json"), new Date(), new Date(Date.now() + 5000)); // newer than the copy
+  // Held open without delete sharing for 1.5 s, as a scanner does right after a write.
+  const holder = spawn("powershell.exe", ["-NoProfile", "-Command", `$f=[System.IO.File]::Open('${copy}','Open','Read','Read'); 'held'; Start-Sleep -Milliseconds 1500; $f.Close()`], { windowsHide: true });
+  await new Promise(resolve => holder.stdout.once("data", resolve));
+  const sync = profile("sync", "claude", dir);
+  await new Promise(resolve => holder.once("exit", resolve));
+  assert.equal(sync.status, 0, sync.stdout + sync.stderr);
+  assert.equal(JSON.parse(await fs.readFile(copy, "utf8")).model, "sonnet");
+  assert.deepEqual((await fs.readdir(dir)).filter(n => n.endsWith(".tmp")), []);
+});
+
 async function fixture(t, tool, mode = "handoff") {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-handoff-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const accounts = path.join(root, "accounts"), paid = path.join(accounts, "paid"), free = path.join(accounts, "free");
   const worktree = path.join(root, "existing-worktree"); await fs.mkdir(worktree);
   for (const dir of [paid, free]) { await fs.mkdir(dir, { recursive: true }); await fs.writeFile(path.join(dir, ".atrous-account.json"), "{}"); }
-  await fs.writeFile(path.join(accounts, "profile.mjs"), "process.exitCode = 0;");
+  // unsynced: refreshing the account's copies of the main settings fails (a file held open).
+  await fs.writeFile(path.join(accounts, "profile.mjs"), mode === "unsynced" ? "process.exitCode = 1;" : "process.exitCode = 0;");
   await fs.writeFile(path.join(accounts, "state.json"), JSON.stringify({ active: { [tool]: "paid" }, auto: { enabled: true, resume: mode !== "disabled" }, accounts: [{ tool, id: "paid", dir: paid }, { tool, id: "free", dir: free }] }));
-  await fs.writeFile(path.join(accounts, "usage.json"), JSON.stringify({ [`${tool}:paid`]: entry(100), ...(mode === "unavailable" ? {} : { [`${tool}:free`]: entry(0) }) }));
-  const env = { ...process.env, ATC_TERMINAL_ID: "fixture:1", FIXTURE_TOOL: tool, FIXTURE_ROOT: root, FIXTURE_MODE: mode, FIXTURE_CWD: worktree };
+  await fs.writeFile(path.join(accounts, "usage.json"), JSON.stringify({ [`${tool}:paid`]: entry(100), ...(["unavailable", "recovered"].includes(mode) ? {} : { [`${tool}:free`]: entry(0) }) }));
+  // relabel: a conversation in the terminal's own folder (the others run in a worktree).
+  const env = { ...process.env, ATC_TERMINAL_ID: "fixture:1", FIXTURE_TOOL: tool, FIXTURE_ROOT: root, FIXTURE_MODE: mode, FIXTURE_CWD: mode === "relabel" ? process.cwd() : worktree };
+  const resume = ["powershell.exe", "-NoExit", "-Command", `& 'C:\\x\\${tool}.ps1' ${tool === "codex" ? "'resume' '--last'" : "'--continue'"}`];
   for (const key of ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]) delete env[key];
   // A key for a different provider must not disable this tool's OAuth-account handoff.
   env[tool === "codex" ? "ANTHROPIC_API_KEY" : "OPENAI_API_KEY"] = "unused-fixture-key";
   const labels = []; let keys = 0;
-  const control = async args => { if (args[0] === "keys") { assert.equal(args[2], "ctrl+d"); keys++; await fs.writeFile(path.join(root, "stop"), ""); } else labels.push(args[2]); return { code: 0 }; };
+  const control = async args => {
+    if (args[0] === "keys") { assert.equal(args[2], "ctrl+d"); keys++; await fs.writeFile(path.join(root, "stop"), ""); return { code: 0 }; }
+    if (args[0] === "get") return { code: 0, text: JSON.stringify({ labels: { "atrous.resume": JSON.stringify(resume) } }) };
+    labels.push(args[2]);
+    // While it waits for room, its own account's window resets (a fresh check shows room), and
+    // another account (reconnected, say) has room too: the agent stays where it is.
+    if (mode === "recovered" && args[2]?.includes('"phase":"waiting"')) {
+      await fs.writeFile(path.join(accounts, "usage.json"), JSON.stringify({ [`${tool}:paid`]: { ...entry(10), at: Date.now() }, [`${tool}:free`]: { ...entry(0), at: Date.now() } }));
+    }
+    return { code: 0 };
+  };
   const args = tool === "codex" ? ["--sandbox", "workspace-write", "original task"] : ["--permission-mode", "acceptEdits", "--settings", JSON.stringify({ fixture: true, hooks: { SessionStart: [] } }), "original task"];
-  const code = await supervise({ tool, args, accounts, env, interactive: true, executor: { command: process.execPath, prefix: [fileURLToPath(new URL("./fixtures/account-agent.mjs", import.meta.url))] }, control });
+  const code = await supervise({ tool, args, accounts, env, interactive: true, executor: { command: process.execPath, prefix: [fileURLToPath(new URL("./fixtures/account-agent.mjs", import.meta.url))] }, control, grace: 1000 });
   const rows = (await fs.readFile(path.join(root, "runs.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
   assert.equal(code, 0);
   if (tool === "claude") {
@@ -116,9 +284,35 @@ async function fixture(t, tool, mode = "handoff") {
   // one in that terminal writes the label once, even without an agent team.
   assert.equal(labels.filter(l => l?.startsWith("atrous.own-turn=")).length, 1);
   assert.equal(labels.find(l => l?.startsWith("atrous.own-turn=")), "atrous.own-turn=");
-  if (mode === "handoff") {
+  // A conversation in another folder than the terminal's keeps the app's own resume form.
+  if (mode !== "relabel") assert.equal(labels.some(l => l?.startsWith("atrous.resume=")), false);
+  if (mode === "stubborn") {
+    // Its CLI ignores the exit keys (a dialog open, text in its input): ended, then resumed.
     const starts = rows.filter(r => r.type === "start");
-    assert.equal(starts.length, 2); assert.equal(keys, 1);
+    assert.equal(starts.length, 2); assert.equal(keys, 2);
+    assert.equal(starts[0].home, paid); assert.equal(starts[1].home, free);
+    assert.equal(starts[1].args.includes(id), true); assert.equal(starts[1].args.includes(CONTINUE), true);
+    assert.equal(rows.filter(r => r.type === "exit").length, 1, "the first one was ended, not exited");
+    assert.equal(labels.includes(`atrous-account=${tool}:free`), true);
+    assert.equal(labels.some(l => l?.includes('"phase":"resumed"')), true);
+  } else if (mode === "recovered") {
+    assert.equal(rows.filter(r => r.type === "start").length, 1); assert.equal(keys, 0);
+    // The "waiting" notice goes once its account has room again, before the agent ends.
+    const waiting = labels.findIndex(l => l?.includes('"phase":"waiting"'));
+    assert.ok(waiting >= 0);
+    assert.ok(labels.indexOf("atrous.account.handoff=", waiting) < labels.lastIndexOf("atrous-account="));
+  } else if (mode === "relabel") {
+    // After a reboot the core brings it back on this conversation, not the folder's newest.
+    assert.equal(rows.filter(r => r.type === "start").length, 1); assert.equal(keys, 0);
+    assert.deepEqual(labels.filter(l => l?.startsWith("atrous.resume=")), [`atrous.resume=${JSON.stringify(exactResume(resume, tool, id))}`]);
+  } else if (mode === "unsynced") {
+    // It starts, and moves, with the copies the accounts already have.
+    const starts = rows.filter(r => r.type === "start");
+    assert.equal(starts.length, 2); assert.equal(starts[0].home, paid); assert.equal(starts[1].home, free);
+  } else if (mode === "handoff") {
+    const starts = rows.filter(r => r.type === "start");
+    // One Ctrl+D, or the second the launcher sends when the CLI takes over 350 ms to exit.
+    assert.equal(starts.length, 2); assert.ok(keys >= 1 && keys <= 2, `${keys} exit keys`);
     assert.equal(starts[0].home, paid); assert.equal(starts[1].home, free);
     assert.equal(starts[0].cwd, process.cwd()); assert.equal(await fs.realpath(starts[1].cwd), await fs.realpath(worktree));
     assert.equal(starts[1].args.includes(id), true); assert.equal(starts[1].args.includes("original task"), false);
@@ -132,4 +326,8 @@ async function fixture(t, tool, mode = "handoff") {
 for (const tool of ["codex", "claude"]) {
   test(`${tool}: quota resumes exact conversation after original process exits`, { timeout: 20_000 }, t => fixture(t, tool));
   for (const mode of ["manual", "transient", "unavailable", "disabled"]) test(`${tool}: ${mode} never restarts`, { timeout: 15_000 }, t => fixture(t, tool, mode));
+  test(`${tool}: a CLI that ignores the exit keys is ended and resumed on the next account`, { timeout: 20_000 }, t => fixture(t, tool, "stubborn"));
+  test(`${tool}: an agent whose own account has room again is not moved when another account frees up`, { timeout: 20_000 }, t => fixture(t, tool, "recovered"));
+  test(`${tool}: an account whose settings copies can't be refreshed still starts and resumes`, { timeout: 20_000 }, t => fixture(t, tool, "unsynced"));
+  test(`${tool}: the terminal comes back after a reboot on its exact conversation`, { timeout: 15_000 }, t => fixture(t, tool, "relabel"));
 }
