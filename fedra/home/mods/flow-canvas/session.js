@@ -17,7 +17,8 @@ const WIN = /^[A-Za-z]:/.test(HOME);
 const CLAUDE = `${HOME}/.claude`;
 
 const links = new Map(); // terminal pid -> { pid: claude pid }
-let plist = null; // { at, promise }
+const misses = new Map(); // terminal pid -> the session files there were when nothing under it had one
+let plist = null; // { at, done, promise }
 
 const normPath = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 const slug = (cwd) => String(cwd).replace(/[^A-Za-z0-9]/g, "-");
@@ -53,6 +54,11 @@ async function claudeLink(terminal) {
   let names = [];
   try { names = await fs.readdir(`${CLAUDE}/sessions`); } catch { return null; }
   const withFile = new Set(names.filter((n) => /^\d+\.json$/.test(n)).map((n) => Number(n.slice(0, -5))));
+  // A Claude Code that never writes a session file (an agent team's teammate in its own pane)
+  // would cost a process listing (~1 s of CPU on Windows) every time it's asked about: the same
+  // session files as at its last listing mean the same answer.
+  const sessions = [...withFile].sort((a, b) => a - b).join(" ");
+  if (tpid && misses.get(tpid) === sessions) return null;
 
   // 1. Process tree: the claude process running under this terminal's shell.
   const procs = tpid ? await processList() : null;
@@ -60,8 +66,9 @@ async function claudeLink(terminal) {
     const below = descendants(procs, tpid).filter((p) => withFile.has(p.pid)).sort((a, b) => b.created - a.created);
     for (const p of below) {
       const info = await readJson(`${CLAUDE}/sessions/${p.pid}.json`);
-      if (info?.sessionId) { links.set(tpid, { pid: p.pid }); return info; }
+      if (info?.sessionId) { misses.delete(tpid); links.set(tpid, { pid: p.pid }); return info; }
     }
+    if (!below.length) misses.set(tpid, sessions); // (one being written is read again next time)
     return null;
   }
 
@@ -82,11 +89,13 @@ async function claudeLink(terminal) {
   return null;
 }
 
-/** One listing of every process: Map pid -> { pid, ppid, created (ms), name }. Shared for 5 s. */
+/** One listing of every process: Map pid -> { pid, ppid, created (ms), name }. Shared while it's
+ *  taken (several seconds on a busy Windows: one per caller piled up) and for 5 s after. */
 function processList() {
   const now = Date.now();
-  if (plist && now - plist.at < 5000) return plist.promise;
-  const promise = (async () => {
+  if (plist && (!plist.done || now - plist.at < 5000)) return plist.promise;
+  const entry = { at: now, done: false };
+  entry.promise = (async () => {
     try {
       const r = WIN
         ? await exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
@@ -103,8 +112,9 @@ function processList() {
       return map.size ? map : null;
     } catch { return null; }
   })();
-  plist = { at: now, promise };
-  return promise;
+  entry.promise.then(() => { entry.done = true; entry.at = Date.now(); });
+  plist = entry;
+  return entry.promise;
 }
 
 /** Processes below root (children started after their parent, so a reused pid can't adopt them). */
