@@ -4173,6 +4173,7 @@ mod tests {
         "on_mouse_down_out",
         "on_drop",
         "on_size_change",
+        "on_bounds_change",
         "drag_paths",
         "on_scroll_wheel",
         "on_pinch",
