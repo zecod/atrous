@@ -62,8 +62,7 @@ layout or a workspace to return to, it does not belong here.
 - Tests and smokes run in isolated sessions (`ATC_SESSION`) with scratch XDG
   paths under `/var/tmp`. Never touch the machine's real core, Atrous, an
   installed herdr-core, or their running agents. Clean up scratch data.
-- `just install` replaces the installed binary and restarts core. Running
-  terminals are kept.
+- `just install` replaces the installed binary and restarts core. Running terminals are kept. It restarts through `scripts/restart-core.sh`, so a core it has to start inherits only the login variables that script lists, not the rest of your shell's. Never run a bare `atc server start` or an autostarting `atc` command from an agent shell when no core is running: that core, and every terminal it opens, takes your env.
 - Real-agent smokes (Claude Code with haiku, Pi with a cheap model) cost
   money. Ask before running them.
 - A dependency change (crates or Ghostty) needs `just notices`; a test fails

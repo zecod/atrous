@@ -16,13 +16,14 @@ Usage: atc <command> [options]
 Terminals
   run <cmd|template> [task]   run it and wait like a shell (--bg: don't wait)
   ls                          list live terminals (--all: finished too)
+                              --table prints a table even when piped
   get <t>                     show one terminal
   attach [t]                  put this terminal on it (ctrl+\ detaches)
   read <t>                    print its screen and history
   kill <t>                    end its program
   rm <t>                      remove a finished terminal
   label <t> k=v...            set labels
-  keep <t> [--off]            replace lost programs with a shell (also run --keep)
+  keep <t> [--off]            recover lost terminals in place (also run --keep)
                               signal death recovers too; streams end on loss, reattach
 
 Talk to programs
@@ -32,6 +33,10 @@ Talk to programs
   wait <t>                    wait until it stops working (--output X: until it prints X,
                               --children: your helpers). Use it instead of sleep.
   put <t> <file>              send a file beside it, print where it landed
+
+Machines
+  machine add|ls|login|update|rename|rm   machines over SSH or a command
+                              (--via 'fly ssh console -a x --pty=false -C')
 
 No terminal
   exec [--on m] <cmd>         run it, print exactly what it wrote, exit with its code
@@ -44,10 +49,8 @@ More
   templates                   list templates
   events                      follow changes live
   server start|stop|status|restart
-                              stop parks kept terminals; next core start gives them shells
+                              stop parks kept terminals; next start resumes them or opens shells
   update [--version X|--from <file>]   latest release, at least X, or a build
-  machine add|ls|login|update|rename|rm   other machines, over ssh or a command
-                              (--via 'fly ssh console -a x --pty=false -C')
   connect                     the API over stdin/stdout (ssh box atc connect)
   schema                      the API as JSON Schema, for app builders
 
@@ -59,6 +62,8 @@ Per command: atc <command> --help
 Settings: ~/.config/atrous-core/config.toml. notes = false: atc types nothing
 on its own (no notes to parent agents, no <atc> tags on messages).
 shell = ["nu"] overrides the shell for new terminals and keep recovery.
+draft_wait = 60: seconds a draft holds sends and notes after your last key;
+0 keeps only the quiet pause. Changes apply to the next delivery.
 
 Examples
   atc run --on vps "cd app && npm test"     like ssh, in a terminal that stays
@@ -111,6 +116,7 @@ Options:
       --terminal <TERMINAL>        Only this terminal
       --children-of <CHILDREN_OF>  Only children of this terminal
       --label <K=V>                Only terminals carrying all of these labels (repeatable)
+      --doc <NAME>                 Documents by name (repeatable); a name ending in `*` is a prefix. Naming narrows, so documents alone hear only them — name a terminal for both
   -h, --help                       Print help
 ```
 
@@ -309,26 +315,28 @@ List live terminals
 Usage: atc ls [OPTIONS]
 
 Options:
-      --all          Include finished terminals
-      --json         JSON output even in a terminal
-      --label <K=V>  Only terminals carrying all of these labels (repeatable)
-  -h, --help         Print help
+      --all           Include finished terminals
+      --json          JSON output even in a terminal
+      --on <MACHINE>  List terminals on another machine (see `atc machine ls`)
+      --label <K=V>   Only terminals carrying all of these labels (repeatable)
+      --table         Print a table even when output is piped
+  -h, --help          Print help
 ```
 
 ## atc machine
 
 ```text
-Other machines, reached over ssh
+Other machines
 
 Usage: atc machine [OPTIONS] <COMMAND>
 
 Commands:
   add     Add a machine you reach with ssh: atc machine add vps
-  ls      List the machines added here
+  ls      List machines
   login   Log in again (a password or code) after the machine says it needs one. On Windows: reconnect once its SSH keys work
   update  Copy this atc there and restart atc there (its terminals keep running)
   rename  Give a machine a new name here
-  rm      Forget a machine (its terminals keep running there)
+  rm      Forget a machine
   help    Print this message or the help of the given subcommand(s)
 
 Options:
@@ -348,8 +356,8 @@ Arguments:
 
 Options:
       --json               JSON output even in a terminal
-      --via <COMMAND>      Reach it with this command instead of ssh: it is given a shell line to run there as its last argument, like ssh (`ssh -p 2222 -i key user@ip`, `fly ssh console -a app --pty=false -C`). It must pass bytes both ways untouched and ask nothing. Needs --name
-      --temp               Mark it short-lived (a sandbox for a task), so clients can show it apart from machines that stay. atc treats it like any other; remove it with `atc machine rm`
+      --via <COMMAND>      Reach it with this command instead of ssh: it is given a shell line to run there as its last argument, like ssh (`ssh -p 2222 -i key user@ip`, `fly ssh console -a app --pty=false -C`). It must pass bytes both ways untouched and ask nothing. Needs --name. On Windows, a program and its arguments (CommandLineToArgvW split, no shell), with the remote line appended as one argument, no console window; Unix stays an sh line. WSL: --via 'wsl.exe -d Ubuntu -e sh -c' --name wsl
+      --hidden             Hide from interactive pickers and client sidebars (e.g. short-lived sandboxes). atc treats it like any other machine; remove it with `atc machine rm`
       --install            Copy this atc there when it has none or one too old, without asking (for scripts; in a terminal you are asked)
       --name <NAME>        What to call it here (default: the target's host)
       --session <SESSION>  The atc session on that machine (default: its default)
@@ -374,7 +382,7 @@ Options:
 ## atc machine ls
 
 ```text
-List the machines added here
+List machines
 
 Usage: atc machine ls [OPTIONS]
 
@@ -402,7 +410,7 @@ Options:
 ## atc machine rm
 
 ```text
-Forget a machine (its terminals keep running there)
+Forget a machine
 
 Usage: atc machine rm [OPTIONS] <MACHINE>
 
@@ -497,7 +505,7 @@ Options:
       --no-notify          Don't type notes about it into its parent
       --outlive-parent     Keep it running when its parent's program ends (by default it ends too)
       --rm                 Remove it right after it exits (once a waiting parent has the exit code)
-      --keep               Replace lost programs with a shell in place, never re-run the original command
+      --keep               Recover a lost terminal in place using its OSC 7577 resume command, if available, or a shell
       --bg                 Start it and come back at once (a server, several workers)
       --timeout <TIMEOUT>  Seconds before a wait checks in, leaving it running (default: config `wait_timeout`, else 180)
   -h, --help               Print help
@@ -518,7 +526,7 @@ Options:
 ## atc send
 
 ```text
-Paste text into a terminal and press Enter (waits for a person to pause)
+Paste text into a terminal and press Enter (waits for a person's unfinished draft)
 
 Usage: atc send [OPTIONS] <TERMINAL> <TEXT>
 
@@ -543,10 +551,10 @@ Start, stop or inspect the core
 Usage: atc server [OPTIONS] <COMMAND>
 
 Commands:
-  start    
+  start    Start a stopped core using this shell's environment
   stop     
   status   
-  restart  Restart the core (e.g. after an update); programs keep running
+  restart  Restart the core with its existing environment. Running programs stay alive
   help     Print this message or the help of the given subcommand(s)
 
 Options:
@@ -557,18 +565,28 @@ Options:
 ## atc server restart
 
 ```text
-Restart the core (e.g. after an update); programs keep running
+Restart the core with its existing environment. Running programs stay alive.
+
+If the core is stopped, it starts with the platform's default environment. Use --fresh to take this shell's environment.
 
 Usage: atc server restart [OPTIONS]
 
 Options:
-      --json  JSON output even in a terminal
-  -h, --help  Print help
+      --fresh
+          Take this shell's environment for new terminals; run from a terminal outside Atrous
+
+      --json
+          JSON output even in a terminal
+
+  -h, --help
+          Print help (see a summary with '-h')
 ```
 
 ## atc server start
 
 ```text
+Start a stopped core using this shell's environment
+
 Usage: atc server start [OPTIONS]
 
 Options:
@@ -636,9 +654,9 @@ Arguments:
 
 Options:
       --children <CHILDREN>
-          Wait on children instead: all = until none is working, any = next news or a message to you.
+          Wait on children. Use all until none is working, or any for news or a message to you.
           
-          `all`: until none of the children is working (one that hasn't reported yet counts as working). `any`: the parent's unseen news (a turn ended, it blocked, it hit an error, it exited), else the next child to stop working; for the parent itself, also a message typed into it while it worked (reason `message`). A child with a sent launch task counts as working until its turn advances past delivery, or it reports done, blocked, error, or exits. Startup idle does not complete that task in either mode. Without a launch task, idle still counts as stopped.
+          `all`: until none of the children is working (one that hasn't reported yet counts as working). `any`: the parent's unseen news (a turn ended, it blocked, it hit an error, it exited), else the next child to stop working. For the parent itself, a message typed into it while it worked also ends the wait (reason `message`). With no news, message, or working child, `any` returns immediately. A child with a sent launch task counts as working until its turn advances past delivery, or it reports done, blocked, error, or exits. Startup idle does not complete that task in either mode. Without a launch task, idle still counts as stopped.
           
           [possible values: any, all]
 

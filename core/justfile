@@ -36,7 +36,7 @@ lint:
     cargo fmt --all -- --check
     cargo deny check
     cargo clippy --locked --all-targets -- -D warnings
-    ZIG="$PWD/scripts/zig-stub.sh" CARGO_TARGET_DIR=target/lint-windows cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
+    PATH="$(rustc --print sysroot)/lib/rustlib/$(rustc -vV | sed -n 's/^host: //p')/bin:$PATH" AWS_LC_SYS_PREBUILT_NASM=1 ZIG="$PWD/scripts/zig-stub.sh" CC_x86_64_pc_windows_msvc="${CC_x86_64_pc_windows_msvc:-$PWD/scripts/zig-cc-cross.sh}" AR_x86_64_pc_windows_msvc="${AR_x86_64_pc_windows_msvc:-llvm-ar}" CARGO_TARGET_DIR=target/lint-windows cargo clippy --locked --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 
 [windows]
 lint:
@@ -88,7 +88,8 @@ release-prepare version:
     @git merge-base --is-ancestor origin/main HEAD || { echo "error: behind origin/main"; exit 1; }
     @! git rev-parse -q --verify "refs/tags/v{{version}}" >/dev/null || { echo "error: v{{version}} already exists"; exit 1; }
     sed -i.bak 's/^version = ".*"/version = "{{version}}"/' crates/atrous-core/Cargo.toml && rm -f crates/atrous-core/Cargo.toml.bak
-    ATC_UPDATE_SCHEMA=1 cargo test -p atrous-core --test m0
+    sed -i.bak '/^name = "atrous-core"$/ { n; s/^version = ".*"$/version = "{{version}}"/; }' Cargo.lock && rm -f Cargo.lock.bak
+    ATC_UPDATE_SCHEMA=1 cargo test --locked -p atrous-core --test m0
     cp schema/atc.openrpc.json schema/released.openrpc.json
     just check
     git add Cargo.lock crates/atrous-core/Cargo.toml schema

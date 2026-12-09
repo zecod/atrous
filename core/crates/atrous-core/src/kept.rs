@@ -1,10 +1,12 @@
-//! Lost kept records stay live without a holder until a replacement shell starts.
-//! One labeled `atrous.resume` (an argv as a JSON array, which Atrous sets on
-//! the agents it starts) comes back running that instead: the agent resuming
-//! its last session, in a shell that stays.
+//! Lost kept terminals stay live without a holder until recovery starts.
+//! A program that said how to resume it (OSC 7577) starts again. Otherwise one
+//! labeled `atrous.resume` (an argv as a JSON array, which Atrous sets on the
+//! agents it starts) comes back running that: the agent resuming its last
+//! session, in a shell that stays. Anything else gets a new shell.
 use crate::holder_proto as proto;
 use crate::runtime::{Core, now_ms};
 use crate::terminals::{KEEP_RETRY_MS, Terminal};
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -28,9 +30,16 @@ impl Terminal {
     }
 }
 
+/// Under what the lost program left on screen, so it isn't taken for something still running.
+const RESTORED: &[u8] = b"\x1b[0m\r\n\x1b[2m-- the program above ended; this is a new shell --\x1b[0m\r\n";
+const RESUMING: &[u8] = b"\x1b[0m\r\n\x1b[2m-- the program above ended; starting it again --\x1b[0m\r\n";
+
 impl Core {
     pub(crate) fn spawn_failed(&self, st: &mut crate::runtime::State, id: u32) {
         let t = st.reg.terminals.get_mut(&id).expect("failed spawn");
+        if let Some(resume) = t.resume.take() {
+            crate::resume::remove_launch(&self.paths.state, resume.launch.as_deref());
+        }
         t.holder = None;
         t.pid = None;
         if st.killing.contains(&id) || !t.keep || t.reason.as_deref().is_none_or(|r| r == "spawn_pending") {
@@ -52,13 +61,15 @@ impl Core {
             return;
         }
         if let Err(e) = self.ensure_holder().await {
-            eprintln!("core: kept terminals waiting for a holder: {e}");
+            let _ = writeln!(io::stderr(), "core: kept terminals waiting for a holder: {e}");
             return;
         }
-        let shell = match crate::config::load(&self.paths.config).and_then(|settings| settings.shell()) {
-            Ok(shell) => shell,
+        let (shell, restore_screen) = match crate::config::load(&self.paths.config)
+            .and_then(|settings| settings.shell().map(|shell| (shell, settings.restore_screen.unwrap_or(false))))
+        {
+            Ok(settings) => settings,
             Err(e) => {
-                eprintln!("core: kept terminals waiting for a shell: {}", e.message);
+                let _ = writeln!(io::stderr(), "core: kept terminals waiting for a shell: {}", e.message);
                 return;
             }
         };
@@ -83,6 +94,7 @@ impl Core {
             let instance = holder.instance.clone();
             let t = st.reg.terminals.get_mut(&id).expect("pending");
             let env = crate::api::child_env(base_env.clone(), t.restart_env.clone());
+            t.identity = crate::api::terminal_identity(&env);
             let cwd = t
                 .last_cwd
                 .as_ref()
@@ -92,13 +104,33 @@ impl Core {
                 .unwrap_or_else(|| {
                     env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
                 });
-            let (env, scope) = crate::api::terminal_env(&self, id, &cwd, env);
+            let mut resume = crate::resume::Resume::new(&self.paths.state);
+            let attempt = t
+                .resume
+                .take()
+                .filter(|_| resume.is_some())
+                .and_then(|old| old.prepare(&self.paths.state, id, &shell, &cwd));
+            let (launch, argv, cwd) = match attempt {
+                Some((file, argv, cwd)) => (Some(file), argv, cwd),
+                // No resume the program asked for (OSC 7577): the one Atrous labeled, else a shell.
+                None => (None, resume_argv(&t.labels).unwrap_or_else(|| shell.clone()), cwd),
+            };
+            let resuming = launch.is_some();
+            let (env, scope) = crate::api::terminal_env(&self, id, &cwd, env, resume.as_ref());
+            if let Some(resume) = &mut resume {
+                resume.rearmed = resuming;
+                resume.launch = launch;
+            }
+            t.resume = resume;
             t.scope = Some(scope);
             t.holder = Some(instance);
-            t.argv = resume_argv(&t.labels).unwrap_or_else(|| shell.clone());
+            t.argv = if resuming { shell.clone() } else { argv.clone() };
             t.cwd = cwd.clone();
             t.template = None;
             t.reported = false;
+            if !resuming {
+                t.afar.clear();
+            }
             t.title.clear();
             t.full_screen = false;
             t.win32_input = false;
@@ -107,10 +139,30 @@ impl Core {
             t.submit = None;
             t.stop = None;
             t.paste_gap_ms = None;
-            let spawn = proto::Spawn { argv: t.argv.clone(), env, cwd, cols: t.cols, rows: t.rows };
-            let mut screen = ghostty_vt::Terminal::new(t.cols, t.rows, self.history_bytes());
-            screen.set_xtversion(&t.identity);
+            let spawn = proto::Spawn { argv, env, cwd, cols: t.cols, rows: t.rows };
+            let identity = t.identity.clone();
+            if !restore_screen {
+                let _ = std::fs::remove_file(self.snapshot_path(id));
+            }
+            // A retry after a failed spawn keeps the screen the first try built.
+            let mut screen = st.screens.remove(&id).filter(|_| restore_screen).unwrap_or_else(|| {
+                let mut screen = ghostty_vt::Terminal::new(spawn.cols, spawn.rows, self.history_bytes());
+                if restore_screen && let Some(old) = self.take_saved_screen(id) {
+                    screen.write(&old.replay());
+                    screen.write(if resuming { RESUMING } else { RESTORED });
+                    // ConPTY paints a new console from the top left: move what was there into history.
+                    if cfg!(windows) {
+                        screen.write(&b"\n".repeat(spawn.rows as usize));
+                        screen.write(b"\x1b[H");
+                    }
+                }
+                screen
+            });
+            screen.set_xtversion(&identity);
             st.screens.insert(id, screen);
+            if !resuming {
+                st.afar_notes.remove(&id);
+            }
             // Claim and queue the snapshot before sending: a slow holder never gets a second spawn.
             // If a crash leaves the spawn unrecorded, the next start kills it.
             self.save(&st);

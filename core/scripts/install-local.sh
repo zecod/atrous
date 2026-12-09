@@ -2,10 +2,11 @@
 # DEVELOPERS ONLY: Atrous builds and installs its core itself (just build,
 # just install at the repo root). This installs core/ alone, for working on it.
 # Builds a release binary into ~/.local/bin (replacing any older one), then
-# restarts the core the planned way so running terminals pick up the new build.
+# restarts the core the planned way so running terminals pick up the new build
+# (never handing this shell's environment to a core it has to start).
 set -eu
 cd "$(dirname "$0")/.."
-nice -n 10 cargo build --release
+nice -n 10 cargo build --locked --release
 bin="${ATC_INSTALL_DIR:-$HOME/.local/bin}"
 mkdir -p "$bin"
 if [ "$(uname -s)" = Darwin ]; then
@@ -19,4 +20,4 @@ else
   mv -f "$bin/atrous-core.new" "$bin/atrous-core"
 fi
 [ -e "$bin/atc" ] || [ -L "$bin/atc" ] || ln -s atrous-core "$bin/atc"
-"$bin/atrous-core" server restart
+sh scripts/restart-core.sh "$bin/atrous-core"
