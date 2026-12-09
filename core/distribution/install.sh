@@ -43,7 +43,7 @@ sha256() {
 }
 
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+trap 'rm -rf "$tmp" "$bin/atrous-core.staged"' EXIT
 
 manifest="$releases/latest/download/manifest.json"
 [ -n "${ATC_VERSION:-}" ] && manifest="$releases/download/v$ATC_VERSION/manifest.json"
@@ -59,7 +59,15 @@ version=$(printf '%s' "$flat" | sed -n 's/^{"version":"\([^"]*\)".*/\1/p')
 curl -fsSL "$url" -o "$tmp/atc.tar.gz" || fail "download failed: $url"
 [ "$(sha256 "$tmp/atc.tar.gz")" = "$want" ] || fail "the download is damaged (checksum mismatch); try again"
 tar -xzf "$tmp/atc.tar.gz" -C "$tmp"
-"$tmp/atrous-core" --version >/dev/null 2>&1 || fail "the downloaded atc does not run on this machine"
+core=$tmp/atrous-core
+if ! "$core" --version >/dev/null 2>&1; then
+  # A noexec mount under the temp dir fails the check with EACCES, which is
+  # not "cannot run here": stage on the destination filesystem and re-check.
+  mkdir -p "$bin"
+  core=$bin/atrous-core.staged
+  cp "$tmp/atrous-core" "$core" && chmod 755 "$core" || fail "cannot stage atc in $bin"
+  "$core" --version >/dev/null 2>&1 || fail "the downloaded atc does not run on this machine"
+fi
 # App completion must converge even before the first bundled release exists.
 if [ "${ATC_BUNDLE_ONLY:-0}" = 1 ] && [ ! -x "$tmp/Atrous Core.app/Contents/MacOS/atrous-core" ]; then
   exit 0
@@ -97,10 +105,10 @@ if [ "$bundle" = 1 ] && [ -x "$tmp/Atrous Core.app/Contents/MacOS/atrous-core" ]
   say "atc $version $action as Atrous Core.app. Recreate pre-update terminals if macOS privacy access is broken; running terminals were kept."
 elif [ -x "$bin/atrous-core" ]; then
   # Swapped the planned way, so its terminals keep running.
-  "$bin/atrous-core" update --from "$tmp/atrous-core" >/dev/null || fail "updating $bin/atrous-core failed (see above)"
+  "$bin/atrous-core" update --from "$core" >/dev/null || fail "updating $bin/atrous-core failed (see above)"
   say "atc updated to $version."
 else
-  cp "$tmp/atrous-core" "$bin/atrous-core.new"
+  cp "$core" "$bin/atrous-core.new"
   chmod 755 "$bin/atrous-core.new"
   mv -f "$bin/atrous-core.new" "$bin/atrous-core"
   say "atc $version installed into $bin/atrous-core."

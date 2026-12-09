@@ -19,7 +19,7 @@ Mods can add their own actions, which are not listed here.
 
 ## `space.new`
 
-Make a space: its name (default: none, so it's called after where its first terminal is), the folder its terminals start in (default: the focused terminal's), its first tab's name (default: none, so it's called by its number), optionally an agent (argv) and its first message (task), and the machine it lives on (`atc machine ls`; default the focused space's machine for keys and clicks, this computer for scripts; empty string: this computer; its terminals start in that machine's home unless folder).
+Make a space: its name (default: none, so it's called after where its first terminal is), the folder its terminals start in (default: the focused terminal's), its first tab's name (default: none, so it's called by its number), optionally an agent (argv) and its first message (task), and the machine it lives on (`atc machine ls`; default the focused space's machine for keys and clicks, this computer for scripts; empty string: this computer; its terminals start in that machine's home unless folder). It is shown at once; focus false keeps the shown space and tab (with no space shown, the new space is shown).
 
 | Argument | Required |
 |---|---|
@@ -29,6 +29,7 @@ Make a space: its name (default: none, so it's called after where its first term
 | `argv` | no |
 | `task` | no |
 | `machine` | no |
+| `focus` | no |
 
 ## `space.close`
 
@@ -59,7 +60,7 @@ Move a space to a position (1 = first).
 
 ## `tab.new`
 
-Make a tab in a space (default: the selected one; name default: none, so it's called by its number) with a terminal in folder (default: the focused terminal's), optionally an agent (argv) and its first message (task); or with a mod as its only pane (`mod`, its `props`: a file, a board). With no space open, a person's new tab starts a space (as space.new).
+Make a tab in a space (default: the selected one; name default: none, so it's called by its number) with a terminal in folder (default: the focused terminal's), optionally an agent (argv) and its first message (task); or with a mod as its only pane (`mod`, its `props`: a file, a board). It is shown at once; focus false adds it last in its space and keeps the shown space and the target space's selected tab. With no space open, a person's new tab starts a space (as space.new).
 
 | Argument | Required |
 |---|---|
@@ -70,6 +71,7 @@ Make a tab in a space (default: the selected one; name default: none, so it's ca
 | `task` | no |
 | `mod` | no |
 | `props` | no |
+| `focus` | no |
 
 ## `tab.close`
 
@@ -91,12 +93,23 @@ Rename a tab (asks the person when no name; an empty name: called by its number 
 
 ## `tab.move`
 
-Move a tab to a position in its space (1 = first).
+Move a tab (the active one if no id) to a position in its space (1 = first), or `by` places left (-) or right (+), wrapping.
 
 | Argument | Required |
 |---|---|
-| `id` | yes |
-| `index` | yes |
+| `id` | no |
+| `index` | no |
+| `by` | no |
+
+## `tab.arrange`
+
+Lay out a tab's panes (default: the shown tab) as a split layout, every share equal: "two-columns", "two-rows", "top-and-two" (one on top, two below), "left-and-two" (one on the left, two stacked right), "three-columns", "grid" (2x2) or "left-and-stack" (one on the left, the rest stacked right; two cells or more). cells: one per cell in reading order (left to right, top to bottom), each a pane id of the tab or {mod, props} for a new mod pane (told its id as props.pane). Every terminal pane of the tab needs a cell; mod panes left out close.
+
+| Argument | Required |
+|---|---|
+| `layout` | yes |
+| `cells` | yes |
+| `tab` | no |
 
 ## `pane.split`
 
@@ -120,7 +133,7 @@ Close a pane and end its terminal.
 
 ## `terminal.open`
 
-Start a terminal: as a new tab (place "tab", default), or "right"/"down" of the focused pane.
+Start a terminal: as a new tab (place "tab", default), "right"/"down" of a pane (default: the focused one), or "into" a mod pane's place (a layout's empty cell; give its pane).
 
 | Argument | Required |
 |---|---|
@@ -128,15 +141,17 @@ Start a terminal: as a new tab (place "tab", default), or "right"/"down" of the 
 | `folder` | no |
 | `place` | no |
 | `name` | no |
+| `pane` | no |
 
 ## `terminal.keep`
 
-Give a running terminal without a pane (a sub-agent) a pane: a new tab, or "right"/"down".
+Give a running terminal without a pane (a sub-agent) a pane: a new tab, "right"/"down" of a pane (default: the focused one), or "into" a mod pane's place (a layout's empty cell; give its pane).
 
 | Argument | Required |
 |---|---|
 | `terminal` | yes |
 | `place` | no |
+| `pane` | no |
 
 ## `terminal.park`
 
@@ -166,7 +181,7 @@ Pin an agent to the top of the agent lists (pinned true) or unpin it (false). Pi
 
 ## `terminal.kill`
 
-End a terminal and its sub-agents.
+End a terminal and its sub-agents. Spare branches whose first sub-agent has a pane or an atrous.space label. Core still applies parent-lifetime rules.
 
 | Argument | Required |
 |---|---|
@@ -238,6 +253,15 @@ Show only this pane of its tab, or all again.
 |---|---|
 | `pane` | no |
 
+## `pane.rename`
+
+Name a pane (default: the focused one; asks the person when no name; an empty name: unnamed again).
+
+| Argument | Required |
+|---|---|
+| `pane` | no |
+| `name` | no |
+
 ## `pane.focus`
 
 Focus a pane (or the pane showing a terminal).
@@ -255,13 +279,25 @@ Focus the pane or focusable mod to the "left", "right", "up" or "down".
 |---|---|
 | `direction` | yes |
 
-## `pane.swap`
+## `pane.resize`
 
-Swap the focused pane with its neighbor in a direction.
+Move the border of a pane (default: the focused one) "left", "right", "up" or "down" by px (default 40), like dragging the divider.
 
 | Argument | Required |
 |---|---|
 | `direction` | yes |
+| `pane` | no |
+| `px` | no |
+
+## `pane.swap`
+
+Swap a pane (default: the focused one) with its neighbor in a direction, or with another pane of its tab (target). Give exactly one of direction or target.
+
+| Argument | Required |
+|---|---|
+| `direction` | no |
+| `pane` | no |
+| `target` | no |
 
 ## `terminal.peek`
 
@@ -280,6 +316,42 @@ Show a terminal in a pane for now, in place of its own (no terminal: back).
 | `terminal` | no |
 | `pane` | no |
 
+## `terminal.select_all`
+
+Select a terminal's whole screen and scrollback (default: the focused one), ready to copy. On the alternate screen, select only that screen.
+
+| Argument | Required |
+|---|---|
+| `terminal` | no |
+
+## `terminal.select`
+
+Start a terminal selection (default: the focused one), replacing the old selection. at defaults to "cursor" or takes {row, col}: zero-based cells, rows from the top of the history including the active screen. mode is "cell" (default), "word" or "line" (like double/triple click). With to: {row, col}, the endpoints are exact and the view follows to. Line mode with to selects whole screen rows. Mods read the inclusive endpoints from focused().selection or terminals(); selection.end is the moving end.
+
+| Argument | Required |
+|---|---|
+| `terminal` | no |
+| `at` | no |
+| `to` | no |
+| `mode` | no |
+
+## `terminal.adjust_selection`
+
+Move the selection's moving end: left, right, up, down, page_up, page_down, home, end, line_start or line_end. The view follows the moving end. Fails if there is no selection. Defaults to the focused terminal.
+
+| Argument | Required |
+|---|---|
+| `terminal` | no |
+| `direction` | yes |
+
+## `terminal.clear_selection`
+
+Clear a terminal's selection (default: the focused one).
+
+| Argument | Required |
+|---|---|
+| `terminal` | no |
+
 ## `terminal.copy`
 
 Copy the focused terminal's selection. With nothing selected, that key goes to the program.
@@ -295,6 +367,15 @@ Scroll a terminal's view of its history (default: the focused one). Give exactly
 | `lines` | no |
 | `pages` | no |
 | `to` | no |
+| `terminal` | no |
+
+## `terminal.send_key`
+
+Send one key in keys.json syntax, such as ctrl-b, to a terminal (default: the focused one). It uses the program's current keyboard mode and goes through the same connection as typing. The terminal must have a view.
+
+| Argument | Required |
+|---|---|
+| `keys` | yes |
 | `terminal` | no |
 
 ## `terminal.paste`
@@ -335,6 +416,14 @@ Show the previous agent.
 
 No arguments.
 
+## `agent.select`
+
+Show an agent by position (1 = first), in the same navigation order as `agent.next`.
+
+| Argument | Required |
+|---|---|
+| `index` | yes |
+
 ## `layout.switch`
 
 Show a layout (layouts/<name>.json), or the next one.
@@ -345,7 +434,7 @@ Show a layout (layouts/<name>.json), or the next one.
 
 ## `layout.clone`
 
-Duplicate a layout as <name>-copy (or as), then show it.
+Duplicate and show a layout, using the requested destination or the next available copy name.
 
 | Argument | Required |
 |---|---|
@@ -480,7 +569,7 @@ No arguments.
 
 ## `app.settings`
 
-Open Settings, Fedra's my-settings (section: look, machines, alerts, updates, privacy, accounts, skills, usage).
+Open Settings, Fedra's my-settings (section: look, machines, alerts, updates, privacy, accounts, skills, usage, and keyboard on macOS).
 
 | Argument | Required |
 |---|---|
@@ -488,7 +577,13 @@ Open Settings, Fedra's my-settings (section: look, machines, alerts, updates, pr
 
 ## `app.check_updates`
 
-Look for a newer Atrous (its core comes inside) now.
+Look for a newer Atrous (its core comes inside) now, even when automatic checks are off.
+
+No arguments.
+
+## `app.download_update`
+
+Download an available Atrous update and stage it for restart.
 
 No arguments.
 
@@ -527,6 +622,12 @@ No arguments.
 ## `app.update`
 
 Restart into the update Atrous downloaded (your terminals keep running).
+
+No arguments.
+
+## `app.restart`
+
+Restart Atrous without requiring a downloaded update (your terminals keep running).
 
 No arguments.
 

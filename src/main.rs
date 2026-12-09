@@ -1,6 +1,7 @@
-// Windows: a window app, no console of its own (see `attach_console`).
-#![cfg_attr(windows, windows_subsystem = "windows")]
+// Windows: a window app, but tests inherit Cargo's console for their child processes.
+#![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 
+mod badge;
 mod bench;
 mod brand;
 mod commands;
@@ -17,8 +18,11 @@ mod mirror;
 mod mirror_sync;
 mod place;
 mod persist;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", test))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_check;
 mod migrate;
 mod mods;
 mod mod_files;
@@ -39,6 +43,7 @@ mod update_notes;
 mod vt;
 mod win32_keys;
 mod window;
+mod wsl;
 
 use gpui::*;
 
@@ -52,7 +57,7 @@ Usage:
   atrous feedback <text>        draft a GitHub issue for the person to review and open
   atrous commands               every command, its arguments, what it does
   atrous status                 what the window shows, and any errors
-  atrous shot [file.png]        save the last window frame (default: atrous-shot.png)
+  atrous shot [file.png]        save the current window frame (default: atrous-shot.png)
   atrous check <mod folder>     load a mod once and report what's wrong
   atrous --skill                Agent Skill: driving the window, and where atc fits
   atrous --version
@@ -71,6 +76,12 @@ pub fn app_id() -> String {
     std::env::var("ATROUS_ID").ok().filter(|s| !s.is_empty()).unwrap_or_else(|| brand::APP_ID.into())
 }
 
+/// The folder tests put their scratch data in: `ATROUS_TEST_TMPDIR` if set, else /var/tmp.
+#[cfg(test)]
+fn test_tmp() -> std::path::PathBuf {
+    std::env::var_os("ATROUS_TEST_TMPDIR").map_or_else(|| "/var/tmp".into(), Into::into)
+}
+
 /// A Windows window app has no console: answers to `atrous ls` and the
 /// like go to the terminal it was started from. Output already piped (agents,
 /// scripts) keeps its pipes.
@@ -84,8 +95,28 @@ fn attach_console() {
     }
 }
 
+fn link_check_path(args: &[String]) -> Option<&std::path::Path> {
+    let mut paths = args.iter().filter(|arg| !matches!(arg.as_str(), "--print-spec" | "--watch" | "--dev"));
+    let path = paths.next()?;
+    (!path.starts_with('-') && paths.next().is_none()).then(|| std::path::Path::new(path))
+}
+
+fn prepare_wsl_check() -> Result<(), String> {
+    if !cfg!(windows) || !settings::path().try_exists().map_err(|e| e.to_string())? { return Ok(()); }
+    let Ok(choices) = settings::load_connection_choices() else { return Ok(()) };
+    wsl::init(choices.wsl);
+    if let Some(distro) = wsl::active() {
+        // A check runs real mod operations. Never fall back to an unvalidated `atc`.
+        let bin = core_bin::find(choices.core.as_deref())?.ok_or_else(|| format!("No guest atrous-core found in WSL ({distro}); install it in Setup before checking mods."))?;
+        core_bin::use_core(bin);
+    }
+    Ok(())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    #[cfg(target_os = "macos")]
+    macos_check::startup(&args);
     #[cfg(windows)]
     if args.len() > 1 {
         attach_console();
@@ -96,8 +127,26 @@ fn main() {
     }
     // `atrous check <mod>` / `atrous types <mod>`: gpui-shell's own checker, with Atrous's module installed.
     if matches!(args.get(1).map(String::as_str), Some("check" | "types")) {
-        mods::install_policy();
-        gpui_shell::host::main_with_components(gpui_shell::FrozenComponentRegistry::default());
+        if args[1] == "check" && let Err(error) = prepare_wsl_check() {
+            eprintln!("atrous check: {error}");
+            std::process::exit(1);
+        }
+        mods::install_check_policy();
+        if args[1] == "check" && let Some(path) = link_check_path(&args[2..]) {
+            let dir = if path.is_file() { path.parent().unwrap_or(path) } else { path };
+            match mods::check_link_mod(dir) {
+                Ok(true) if dir.join("link.js").is_file() && !dir.join("main.js").is_file() => {
+                    println!("check passed: {}", dir.display());
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    eprintln!("atrous check: {error:#}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        herdr_shell::host::main_with_components(herdr_shell::FrozenComponentRegistry::default());
         return;
     }
     if matches!(args.get(1).map(String::as_str), Some("do" | "status" | "ls" | "commands" | "feedback" | "shot")) {
@@ -122,10 +171,15 @@ fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_env("ATROUS_LOG")
-                .unwrap_or_else(|_| "warn,atrous=info,gpui_shell=info".into()),
+                // Keep gpui_shell=info for JS console logs (SCRIPT_TARGET = "gpui_shell::script").
+                .unwrap_or_else(|_| "warn,atrous=info,herdr_shell=info,gpui_shell=info".into()),
         )
         .init();
 
+    update::leave_install_folder();
+    // The update choice counts before anything else: Automatic puts a
+    // waiting update in place now.
+    update::set_mode(settings::updates_setting(&settings::load_person()).unwrap_or_default());
     if update::apply_on_startup() {
         return;
     }
@@ -137,12 +191,15 @@ fn main() {
     telemetry::clock();
     // A first start sizes the app to the screen and the system's text size.
     let fresh = !settings::path().exists();
+    // A migrated home brings its own update choice.
+    update::set_mode(settings::updates_setting(&settings::load_person()).unwrap_or_default());
     // The core Atrous ships (or one chosen in settings); without one, the setup screen says so.
-    let person = settings::load_person();
-    let configured = person.as_ref().ok().and_then(|p| p.core.clone());
-    let core: Result<std::sync::Arc<hc::Core>, setup::Need> = match core_bin::find(configured.as_deref()) {
-        None => Err(setup::Need::Install),
-        Some(bin) => {
+    let choices = settings::load_connection_choices().unwrap_or_default();
+    wsl::init(choices.wsl);
+    let core: Result<std::sync::Arc<hc::Core>, setup::Need> = match core_bin::find(choices.core.as_deref()) {
+        Err(error) => Err(setup::Need::Connect(error)),
+        Ok(None) => Err(setup::Need::Install),
+        Ok(Some(bin)) => {
             core_bin::use_core(bin);
             core_bin::ensure_atc();
             // A core from the separate install or an older Atrous restarts
@@ -153,7 +210,7 @@ fn main() {
                 Ok(core) => hc::check(&core.hello).map(|()| core).map_err(setup::Need::Fix),
                 Err(e) => {
                     eprintln!("atrous: {e:#}");
-                    Err(setup::Need::Install)
+                    Err(setup::Need::connection(e))
                 }
             }
         }
@@ -172,7 +229,8 @@ fn main() {
     tmux_shim::install();
 
     gpui_platform::application()
-        .with_assets(gpui_shell::AppAssets::new(mods::app_dir()))
+        // Mods run programs already; the user's own links (dotfiles, Nix) may point out.
+        .with_assets(herdr_shell::AppAssets::new(mods::app_dir()).following_links())
         .run(move |cx| {
             let fonts = settings::BUNDLED_FONTS.iter().map(|f| std::borrow::Cow::Borrowed(*f)).collect();
             if let Err(e) = cx.text_system().add_fonts(fonts) {
@@ -183,6 +241,11 @@ fn main() {
             mods::init(cx);
             // Not restarted for it: the update goes in when the app quits.
             cx.on_app_quit(|cx| {
+                if let Some(active) = wsl::active()
+                    && settings::load_connection_choices().is_ok_and(|choices| choices.wsl.as_deref() != Some(active))
+                {
+                    wsl::keep_awake(false);
+                }
                 let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
                 // Where the window was, for the next start (a quit never asks the window).
                 for w in cx.windows() {
@@ -196,7 +259,7 @@ fn main() {
                 }
                 mods::finish_shared();
                 telemetry::quit();
-                update::apply();
+                let _ = update::apply(update::Apply::Automatic);
                 async {}
             })
             .detach();
@@ -241,6 +304,10 @@ pub fn open_main(core: std::sync::Arc<hc::Core>, requests: async_channel::Receiv
                     traffic_light_position: cfg!(target_os = "macos").then(|| point(px(12.0), px(7.0))),
                 }),
                 app_owns_titlebar_drag: cfg!(target_os = "macos"),
+                // Linux: open with the title bar the shipped layouts draw. Turning the
+                // system's off on the first render, while KWin maps the window, shrinks
+                // it to 20x20; turning it on later (a "system" layout) is fine.
+                window_decorations: Some(WindowDecorations::Client),
                 // Side-by-side builds (ATROUS_ID) get their own dock icon.
                 app_id: Some(app_id()),
                 focus: opens_in_front(),

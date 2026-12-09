@@ -104,3 +104,9 @@ and macOS builds are ad-hoc signed with the identifier `io.github.zecod.atrous.c
 
 `atc update --from /path/to/atrous-core` installs a local build instead of downloading one.
 Only use a build you trust. The updater's compatibility checks are not a review of its code.
+
+On macOS, a release that ships `Atrous Core.app` installs as that bundle when atc is installed under your home folder and not as root.
+The installer and `atc update` refuse the bundle unless `codesign` finds the identifier `io.github.zecod.atrous.core`.
+Atrous has no Apple Developer ID team yet, so an ad-hoc signature with that identifier is enough, from the default release service, another `ATC_RELEASES_URL` or `atc update --from` a bundle alike: that service or file is trusted as it is.
+Once atc runs from the bundle, an update will not replace it with a bare executable.
+As root or outside your home folder, they install the plain `atrous-core` executable, checked only by its SHA-256.

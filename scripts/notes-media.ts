@@ -62,7 +62,8 @@ async function clip(scene: string, v: string) {
   const script = join(root, "scripts/notes-clips", scene + ".sh");
   if (!await Bun.file(script).exists()) throw new Error(`unknown scene: ${scene}`);
   const name = `notes-clip-${scene}-${process.pid}`;
-  const env = { ...process.env, ATROUS_SANDBOX: name, ATROUS_HOME: `/var/tmp/atrous-${name}/home` };
+  const sandboxRoot = `/var/tmp/atrous-${name}`;
+  const env = { ...process.env, ATROUS_SANDBOX: name, ATROUS_HOME: join(sandboxRoot, "home"), ATROUS_SANDBOX_USER_HOME: join(sandboxRoot, "user") };
   const frames = await mkdtemp("/var/tmp/atrous-notes-frames-");
   const pointerFile = join(frames, "pointer.json");
   const crop = (await Bun.$`bash ${script} crop`.cwd(root).quiet().text()).trim();
@@ -94,8 +95,10 @@ async function clip(scene: string, v: string) {
     const dir = join(mediaDir, v);
     await mkdir(dir, { recursive: true });
     const out = join(dir, scene + ".webp");
-    for (const width of [1200, 1100, 960]) {
-      await run(["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-framerate", "12", "-i", join(frames, "%03d.png"), "-vf", `crop=${crop},scale=${width}:-2:flags=lanczos`, "-c:v", "libwebp_anim", "-lossless", "1", "-compression_level", "6", "-loop", "0", out]);
+    const cropWidth = Number(crop.split(":")[0]);
+    for (const width of new Set([1200, 1100, 960].map(width => Math.min(width, cropWidth)))) {
+      const filter = width === cropWidth ? `crop=${crop}` : `crop=${crop},scale=${width}:-2:flags=lanczos`;
+      await run(["ffmpeg", "-hide_banner", "-loglevel", "warning", "-y", "-framerate", "12", "-i", join(frames, "%03d.png"), "-vf", filter, "-pix_fmt", "bgra", "-c:v", "libwebp_anim", "-lossless", "1", "-compression_level", "6", "-loop", "0", out]);
       if (Bun.file(out).size <= limit) { console.log(`${out} (${Bun.file(out).size} bytes)`); return; }
     }
     await rm(out);

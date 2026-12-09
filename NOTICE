@@ -6,7 +6,8 @@ Atrous is a modified fork of herdr-app / herdr-core by herdrdev
 licensed under the Apache License 2.0 (see LICENSE). This repository is the
 app (herdr-app); the core lives at https://github.com/zecod/atrous-core.
 
-Changes from herdr-app 0.1.13, made by the Atrous authors:
+Atrous started from herdr-app 0.1.13 and merges herdr-app's later releases
+(through 0.1.21 so far). Changes from herdr-app, made by the Atrous authors:
 - Rebranded: the app, its CLI and Cargo package are `atrous`; the window and
   bundle id is io.github.zecod.atrous; its home is ~/.config/atrous
   (ATROUS_HOME); every HERDR_* environment variable is ATROUS_*, and the core
@@ -23,8 +24,8 @@ Changes from herdr-app 0.1.13, made by the Atrous authors:
 - Fedra (fedra/) is the built-in UI and default layout; Settings, the
   first-run flow and the stock panels are Atrous's own.
 - Usage telemetry removed; feedback opens a GitHub issue instead of posting to
-  herdr's service; updates come from GitHub releases of zecod/atrous and
-  zecod/atrous-core. No requests go to herdr's servers.
+  herdr's service; updates come from GitHub releases of zecod/atrous, one
+  archive with the app and its core. No requests go to herdr's servers.
 - Installers, packaging, release workflow and documentation adapted to the
   new names and endpoints.
 

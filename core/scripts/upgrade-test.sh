@@ -17,10 +17,10 @@ if [ ! -x "$bin" ]; then
     else
         git -C "$src" submodule update --init --depth 1 vendor/ghostty
     fi
-    (cd "$src" && CARGO_TARGET_DIR=/var/tmp/atc-upgrade/target cargo build -q --bin atrous-core)
+    (cd "$src" && CARGO_TARGET_DIR=/var/tmp/atc-upgrade/target cargo build --locked -q --bin atrous-core)
     mkdir -p "$(dirname "$bin")"
     cp /var/tmp/atc-upgrade/target/debug/atrous-core "$bin"
     git -C "$root" worktree remove --force "$src"
 fi
 cd "$root"
-ATC_OLD_BIN="$bin" cargo test -q --test upgrade -- --nocapture
+ATC_OLD_BIN="$bin" cargo test --locked -q --test upgrade -- --nocapture

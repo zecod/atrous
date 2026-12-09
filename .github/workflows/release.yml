@@ -54,8 +54,6 @@ jobs:
           - { target: macos-aarch64, runner: macos-15 }
           - { target: windows-x86_64, runner: windows-2022 }
     runs-on: ${{ matrix.runner }}
-    # Only tags can access the release environment's Apple certificate.
-    environment: ${{ github.ref_type == 'tag' && 'release' || 'build' }}
     timeout-minutes: 45
     defaults:
       run:
@@ -89,9 +87,7 @@ jobs:
         # A stuck package mirror fails here in minutes, not at the job's limit.
         timeout-minutes: 10
         run: |
-          apt="-o Acquire::Retries=3 -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30"
-          sudo apt-get $apt update
-          sudo apt-get $apt install -y --no-install-recommends \
+          scripts/ci-apt \
             pkg-config clang libclang-dev \
             libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libfontconfig-dev libfreetype-dev
@@ -109,10 +105,6 @@ jobs:
       - name: Keep unchanged sources fresh
         run: scripts/ci-sources restore
       - name: Build and pack
-        env:
-          RELEASES_URL: ${{ vars.RELEASES_URL }}
-          APPLE_CERTIFICATE_P12: ${{ runner.os == 'macOS' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_P12 || '' }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ runner.os == 'macOS' && github.ref_type == 'tag' && secrets.APPLE_CERTIFICATE_PASSWORD || '' }}
         run: scripts/package
       - name: Verify release notices
         run: |
@@ -226,17 +218,51 @@ jobs:
           overwrite: true
           retention-days: 7
 
+  # Signs Atrous.app with the Developer ID (the core's helper bundle first;
+  # the app's signature then seals it in) and repacks it, on the repo owner's
+  # tag pushes. The build itself never sees the certificate.
+  sign-macos:
+    needs: build
+    if: github.event_name == 'push' && github.ref_type == 'tag' && github.triggering_actor == github.repository_owner
+    environment: release
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: atrous-macos-aarch64
+          path: dist
+      - run: tar -xzf dist/atrous-macos-aarch64.tar.gz -C dist
+      - name: Sign macOS app
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+        run: |
+          bash core/scripts/mac-sign "dist/Atrous.app/Contents/Helpers/Atrous Core.app"
+          scripts/mac-sign dist/Atrous.app
+      - run: tar -czf dist/atrous-macos-aarch64.tar.gz -C dist Atrous.app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: atrous-macos-aarch64
+          path: dist/atrous-macos-aarch64.tar.gz
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 7
+
   # The GitHub release v<version>: created as a draft, every file uploaded,
   # then published, so `releases/latest/download/manifest.json` (what installed
   # apps and the installers read) never points at a version whose files
   # aren't there yet.
   publish:
-    needs: [build, sign-windows, ci-passed]
+    needs: [build, sign-macos, sign-windows, ci-passed]
     # Only a tag push by the repo owner publishes: anyone with write access can
     # re-run an old tag's run. sign-windows may be skipped, not failed.
     if: >-
       !cancelled() && needs.build.result == 'success' && needs.sign-windows.result != 'failure'
-      && needs.ci-passed.result == 'success'
+      && needs.sign-macos.result == 'success' && needs.ci-passed.result == 'success'
       && github.event_name == 'push' && github.ref_type == 'tag' && github.triggering_actor == github.repository_owner
     environment: release
     runs-on: ubuntu-latest
@@ -288,7 +314,7 @@ jobs:
   # The drag-and-drop download, added to the published release; never holds
   # up update publishing above.
   mac-dmg:
-    needs: [build, ci-passed, publish]
+    needs: [sign-macos, ci-passed, publish]
     if: github.event_name == 'push' && github.ref_type == 'tag' && github.triggering_actor == github.repository_owner
     environment: release
     runs-on: macos-15

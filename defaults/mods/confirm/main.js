@@ -47,6 +47,7 @@ export default class Confirm extends View {
       })
       .size_full()
       .min_h(0)
+      .rounded(8)
       .bg(t.popover)
       .text_size(13)
       .child(

@@ -2,7 +2,7 @@
 
 Atrous is a desktop app for terminals and coding agents. Keep work in spaces, see which agents need you, and leave terminals running when you close the window.
 
-Atrous is a rebranded fork of [herdr-app](https://github.com/herdrdev/herdr-app) and [herdr-core](https://github.com/herdrdev/herdr-core) by herdrdev, both under the Apache License 2.0, the way Cursor forked VS Code. It starts from herdr-app 0.1.13. See [NOTICE](NOTICE) for the attribution and the list of changes, and [LICENSE](LICENSE).
+Atrous is a rebranded fork of [herdr-app](https://github.com/herdrdev/herdr-app) and [herdr-core](https://github.com/herdrdev/herdr-core) by herdrdev, both under the Apache License 2.0, the way Cursor forked VS Code. It started from herdr-app 0.1.13 and merges herdr-app's later releases. See [NOTICE](NOTICE) for the attribution and the list of changes, and [LICENSE](LICENSE).
 
 ## What changed from herdr-app
 
@@ -33,6 +33,8 @@ curl -fsSL https://github.com/zecod/atrous/releases/latest/download/install.sh |
 ```
 
 The core comes inside: there's nothing else to install. A core still running from an earlier, separate atrous-core install keeps its terminals; Atrous's next start moves them to its own core.
+
+On Windows, uninstall Atrous from **Settings → Apps → Installed apps**. Your settings and mods in `~/.config/atrous` are kept.
 
 ## Build and install from source
 
@@ -83,15 +85,28 @@ The window arranges terminals; the core runs them. Closing the window leaves the
 
 Add an SSH machine from Settings → Machines; spaces on that machine run their terminals there, in that machine's own atrous-core.
 
+After a reboot or core crash, kept panes come back in their last folders. A program that tells the terminal how to resume it ([OSC 7577](https://www.superlogical.com/rex/docs/build/program-resume), pi does) starts again there; other panes get a fresh shell.
+
+On Windows, Settings → Machines can also run your terminals in WSL: pick a distro and restart. Your terminals, agents and files live on Linux (atrous-core runs inside the distro; Atrous offers to install it there), and Atrous stays a Windows app.
+
 ## Make it yours
 
-Open the command palette to find an action by name, or open Settings to change fonts, colors, sounds and other preferences. A **layout** arranges the window. **Mods** are small JavaScript programs that draw its panels, menus and dialogs. Duplicate a shipped layout or mod before changing its structure or code; Atrous updates the shipped ones on start.
+Open the command palette to find an action by name, or open Settings to change fonts, colors, sounds and other preferences. Settings › Look also adjusts terminal line height, cell width and scroll speed (all 100% by default; layouts can override them with `terminal_line_height` (0.8–2), `terminal_cell_width` (0.8–2) and `terminal_scroll_speed` (0.1–5)). A **layout** arranges the window. **Mods** are small JavaScript programs that draw its panels, menus and dialogs. Duplicate a shipped layout or mod before changing its structure or code; Atrous updates the shipped ones on start.
 
 Ctrl+Shift+P shows every command and its key (Cmd+Shift+P on macOS). Change any key in `keys.json`.
 
 [Layouts and mods](docs/mods.md) · [Commands](docs/commands.md) · [Security and privacy](docs/security.md)
 
-Mods are trusted code, not sandboxed extensions. Read a mod before installing it.
+On macOS, Cmd+A selects the terminal's whole screen and scrollback, ready for Cmd+C; in vim and other alternate-screen apps, only that screen. Linux and Windows keep Ctrl+A for the shell; bind `terminal.select_all` in `keys.json` if you want it.
+
+## Updates and privacy
+
+Settings → Updates lets you choose Automatic, Notify only, or Off. Automatic checks hourly, downloads updates, and applies them on quit or restart. Notify only checks hourly and lets you choose when to download and restart. Off checks only when you click Check now. Updates come from GitHub releases of zecod/atrous, the app and its core together; your terminals keep running through an update.
+Package managers can set `ATROUS_NO_UPDATE=1` to turn off in-app updates. On macOS, Finder and Dock launches don't inherit shell environment variables: set `"updates": "off"` in `settings.json` instead.
+What's New opens after select updates and is available from the command palette. Builds from source do not update themselves.
+
+Atrous collects and sends no usage data.
+Mods are trusted code, not sandboxed extensions. Read a mod before installing it, and see [security and privacy](docs/security.md).
 
 ## For agents
 
