@@ -122,14 +122,17 @@ export default class WorkspaceStatus extends View {
   }
 
   // The palette key as actually bound, not a hardcoded one; without a
-  // binding the hint stays useful ("commands") instead of lying.
+  // binding the hint stays useful ("commands") instead of lying. keys() reads keys.json on the UI
+  // thread, and this bar redraws with every agent's news: worked out again at most every 5 s.
   hint(t) {
+    if (this.hinted && Date.now() - this.hinted.at < 5000) return this.hinted.text;
     const mac = window()?.platform === "macos";
     const mod = { cmd: mac ? "⌘" : "Ctrl+", ctrl: mac ? "⌃" : "Ctrl+", shift: mac ? "⇧" : "Shift+", alt: mac ? "⌥" : "Alt+", option: mac ? "⌥" : "Alt+" };
     const b = keys().find((k) => k.section === "global" && k.action === "app.palette");
     const parts = b && b.keys.endsWith("--") ? [...b.keys.slice(0, -2).split("-"), "-"] : b?.keys.split("-");
     const key = parts && parts.map((p) => mod[p.toLowerCase()] ?? p.toUpperCase()).join("");
-    return key ? `${key}  commands` : "commands";
+    this.hinted = { at: Date.now(), text: key ? `${key}  commands` : "commands" };
+    return this.hinted.text;
   }
 
   // ---- one operation at a time ----
