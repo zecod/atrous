@@ -306,7 +306,10 @@ fn own_folder_first(env: &mut BTreeMap<String, String>, dir: &std::path::Path) {
     let path = env.get(&key).cloned().unwrap_or_default();
     let same = |d: &std::path::Path| {
         if cfg!(windows) {
-            d.as_os_str().to_string_lossy().trim_end_matches('\\').eq_ignore_ascii_case(dir.as_os_str().to_string_lossy().trim_end_matches('\\'))
+            d.as_os_str()
+                .to_string_lossy()
+                .trim_end_matches('\\')
+                .eq_ignore_ascii_case(dir.as_os_str().to_string_lossy().trim_end_matches('\\'))
         } else {
             d == dir
         }

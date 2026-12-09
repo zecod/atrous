@@ -67,9 +67,12 @@ fn a_core_beside_the_atrous_binary_or_in_its_helper_bundle_ships_with_atrous() {
     std::fs::write(root.join(format!("atrous{exe}")), "").unwrap();
     assert!(shipped_with_atrous(&core));
     assert_eq!(installed_by_path(&core), Some("atrous"));
-    let helper = std::path::Path::new("/Applications/Atrous.app/Contents/Helpers/Atrous Core.app/Contents/MacOS/atrous-core");
+    let helper =
+        std::path::Path::new("/Applications/Atrous.app/Contents/Helpers/Atrous Core.app/Contents/MacOS/atrous-core");
     assert!(shipped_with_atrous(helper));
-    assert!(!shipped_with_atrous(std::path::Path::new("/Users/me/.local/share/atrous-core/active/Atrous Core.app/Contents/MacOS/atrous-core")));
+    assert!(!shipped_with_atrous(std::path::Path::new(
+        "/Users/me/.local/share/atrous-core/active/Atrous Core.app/Contents/MacOS/atrous-core"
+    )));
     std::fs::remove_dir_all(root).unwrap();
 }
 
