@@ -207,7 +207,9 @@ export default class Browser extends View {
       if (!this.wantNative()) return;
       const shown = this.isShown();
       if (shown !== this.visible) { this.updateVisibility(shown); this.wake(cx); cx.notify(); }
-      this.sendPlace(cx);
+      // Hidden and the host told so: nothing to place, and no heartbeat (without one it keeps the
+      // view hidden). This copy lives on while another panel shows.
+      if (this.visible || this.placedVisible !== false) this.sendPlace(cx);
     });
     if (this.wantNative()) cx.spawn(async (cx) => {
       // Atrous's own process, so the host owns its view to the right window: exec runs programs
@@ -254,6 +256,7 @@ export default class Browser extends View {
     if (!force && key === this.lastPlaceKey && Date.now() - (this.lastPlaceAt ?? 0) < 1000) return;
     this.lastPlaceKey = key;
     this.lastPlaceAt = Date.now();
+    this.placedVisible = st.visible;
     // Serialize placement: a slow older request must never overtake a resize or hide.
     this.pendingPlace = st;
     if (!this.placing) {
@@ -827,13 +830,23 @@ export default class Browser extends View {
     this.send({ t: "wheel", x: p.x, y: p.y, dx, dy, modifiers: e.modifiers }, cx);
   }
 
+  // keys() reads and parses keys.json on the UI thread each time; placing the view asks ten times
+  // a second, so it's read again at most every 2 s.
+  keyList() {
+    if (!this.keysRead || Date.now() - this.keysRead.at > 2000) {
+      let list = [];
+      try { list = keys(); } catch {}
+      this.keysRead = { at: Date.now(), list };
+    }
+    return this.keysRead.list;
+  }
+
   // Keys Atrous binds (keys.json: global, this layout's, this mod's) stay Atrous's, so alt-h /
   // alt-left still leave the panel and ctrl-tab still switches tabs.
   atrousKeys() {
     const layoutName = String(shared("layout") ?? "");
     const sections = new Set(["global", `layout:${layoutName}`, `mod:${MOD}`]);
-    let list = [];
-    try { list = keys(); } catch {}
+    const list = this.keyList();
     const sig = `${layoutName}|${list.length}`;
     if (this.keySig !== sig) {
       this.keySig = sig;
@@ -846,8 +859,7 @@ export default class Browser extends View {
   // native view: pressed in the page, the host runs the action in Atrous.
   atrousKeyActions() {
     const layoutName = String(shared("layout") ?? "");
-    let list = [];
-    try { list = keys(); } catch {}
+    const list = this.keyList();
     const sig = `${layoutName}|${list.length}`;
     if (this.keyActSig !== sig) {
       this.keyActSig = sig;
