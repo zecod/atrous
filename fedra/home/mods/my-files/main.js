@@ -42,6 +42,10 @@ function shownIn(node, mod) {
 }
 
 const GAP = 2000; // ms: file events refresh at most this often (a build writes a lot)
+// A slow refresh (a big repo: `git status` and a listing per open folder, seconds on Windows) waits
+// this many times its own length before the next, at most a minute: else agents editing kept it
+// scanning back to back.
+const SLOW = 5, MAX_GAP = 60000;
 const WIDE = 680; // px: the panel's width while a file is open, when it was narrower
 // Git marks, most important first when a folder sums up what's under it.
 const RANK = { C: 5, D: 4, M: 3, A: 2, U: 1 };
@@ -108,7 +112,7 @@ export default class Files extends View {
   // A refresh when it's worth one: now if visible (at most every GAP ms), else when it shows.
   poke(cx) {
     if (!this.live()) { this.stale = true; return; }
-    const wait = this.lastRefresh + GAP - Date.now();
+    const wait = this.lastRefresh + (this.gap ?? GAP) - Date.now();
     if (wait <= 0) return this.refresh(cx);
     if (this.trailing) return;
     this.trailing = true;
@@ -207,7 +211,10 @@ export default class Files extends View {
         this.marks = marks; this.error = null; this.watch(cwd, cx);
       } catch (e) { if (this.current(context)) this.error = String(e); }
       finally {
-        if (this.context === context) this.loading = false;
+        if (this.context === context) {
+          this.loading = false;
+          this.gap = Math.min(MAX_GAP, Math.max(GAP, SLOW * (Date.now() - this.lastRefresh)));
+        }
         this.changed(cx);
         if (this.again && this.context === context) { this.again = false; this.poke(cx); }
       }
