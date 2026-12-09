@@ -19,7 +19,12 @@
 //   and a change of fetcher: each account is asked at most every 5 minutes (a 429 waits for its
 //   Retry-After, never less); a click refreshes what's due (Codex: a minute after its last answer).
 // - An account whose access token has expired (Claude: unused for hours; Codex: 10 days) isn't
-//   asked: the tool renews it the next time it runs there; its last numbers stay, "not updated".
+//   asked: the tool renews it the next time it runs there; its last numbers stay, shown with
+//   their age ("updated 3h ago"; a window that reset since shows empty). A new login or a renewed
+//   token (the credentials' expiry changed) is asked at once. A 401 marks the login `denied`:
+//   the card's error line and Settings > Accounts offer to reconnect it.
+// - accounts/usage.json (saveUsageSnapshot) is replaced on every pass: account launchers pick
+//   the account a quota-stopped agent resumes on from it.
 // - If an account's email changes (someone logged in to another account in that folder), its old
 //   numbers are dropped before anything is drawn.
 // - A switch (Settings, a click here, the automatic one) is picked up at once: setActive runs
@@ -38,7 +43,7 @@ import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { readTextFile, writeTextFile, appHome, theme, layout, run, openOverlay, shared, setShared, notify, nextCommand, terminals } from "atrous";
 import * as fs from "fs/promises";
-import { TOOLS, TOOL_KEYS, keyOf, cap, readState, updateState, publish, currentState, setActive, accountsOf, activeOf, homeOf, readLogin, readEmail, binding, limitName, pairRows, displayName, shortName } from "./accounts-core.js";
+import { TOOLS, TOOL_KEYS, keyOf, cap, readState, updateState, publish, currentState, setActive, accountsOf, activeOf, homeOf, readLogin, readEmail, binding, limitName, pairRows, displayName, shortName, saveUsageSnapshot, beforeFetch, needsLogin, nowPct, staleness } from "./accounts-core.js";
 
 const I = (name) => `mods/usage-card/${name}.svg`;
 const EVERY = 5 * 60000; // per account
@@ -128,8 +133,6 @@ async function fetchCodex(tokens) {
   });
   return { rows, plan: cap(d.plan_type ?? ""), blocked: Boolean(d.rate_limit?.limit_reached) };
 }
-
-const LOGIN_TEXT = { out: "Not logged in", expired: "Login expired", apikey: "API key: no plan limits" };
 
 export default class UsageCard extends View {
   init(_props, cx) {
@@ -282,17 +285,10 @@ export default class UsageCard extends View {
           const login = await readLogin(a).catch(() => ({ state: "out" }));
           const who = await readEmail(a).catch(() => null);
           if (who && who !== a.email) emails[key] = who;
-          let entry = { ...(usage[key] ?? {}) };
-          // Another identity in that folder: its numbers aren't this one's.
-          if (who && entry.who && entry.who !== who) entry = {};
-          entry = { ...entry, login: login.state, plan: login.plan || entry.plan || "", who: who ?? entry.who ?? null, fetching: false };
-          if (login.state !== "in") {
-            usage[key] = { ...entry, rows: [], error: LOGIN_TEXT[login.state] ?? "Not logged in", note: null, stale: null };
-            continue;
-          }
+          // Another identity in that folder drops its numbers; a new login asks at once.
+          const { entry, due } = beforeFetch(usage[key], login, who, { tool: a.tool, manual });
           const now = Date.now();
-          const due = manual && a.tool === "codex" ? now - (entry.http ?? 0) >= SOON : now >= (entry.next ?? 0);
-          if (!due) { usage[key] = entry; continue; }
+          if (!due || login.state !== "in") { usage[key] = entry; continue; }
           if (!login.fresh) {
             usage[key] = { ...entry, rows: entry.rows ?? [], error: null, stale: entry.rows?.length ? "not updated" : null, note: `Updates when ${TOOLS[a.tool].name} next runs on it`, next: now + SOON };
             continue;
@@ -307,24 +303,23 @@ export default class UsageCard extends View {
           }
           const t = Date.now();
           if (r.rows) {
-            usage[key] = { ...entry, plan: r.plan || entry.plan, rows: r.rows, blocked: Boolean(r.blocked), at: t, error: null, stale: null, note: null, http: t, next: t + EVERY, fetching: false };
+            usage[key] = { ...entry, plan: r.plan || entry.plan, rows: r.rows, blocked: Boolean(r.blocked), at: t, error: null, denied: false, stale: null, note: null, http: t, next: t + EVERY, fetching: false };
           } else {
             // A passing failure (offline, rate limited, server error) keeps the last good numbers.
             const keep = entry.rows?.length && (r.offline || r.http === 429 || r.http >= 500);
             const next = r.offline ? t + SOON : t + (r.retry ?? (a.tool === "claude" ? EVERY : SOON));
+            // A 401: the service refused this login; Settings offers Reconnect.
             usage[key] = keep
               ? { ...entry, stale: "not updated", http: r.offline ? entry.http : t, next, fetching: false }
-              : { ...entry, rows: [], at: null, error: r.error, note: null, http: r.offline ? entry.http : t, next, fetching: false };
+              : { ...entry, rows: [], at: null, error: r.error, denied: r.http === 401, note: null, http: r.offline ? entry.http : t, next, fetching: false };
           }
           this.publishUsage(usage);
         }
         for (const k of Object.keys(usage)) if (!st.accounts.some((a) => keyOf(a) === k)) delete usage[k];
         this.publishUsage(usage);
-        // A read-only, credential-free snapshot for account launchers. One atomic write per
-        // completed fetch pass; an expired snapshot never authorizes a running-agent handoff.
-        const snapshot = Object.fromEntries(Object.entries(usage).map(([key, u]) => [key,
-          { login: u.login, rows: u.rows, blocked: u.blocked, at: u.at, stale: Boolean(u.stale), error: Boolean(u.error) }]));
-        await writeTextFile(`${appHome().replace(/\\/g, "/")}/accounts/usage.json`, JSON.stringify(snapshot)).catch(() => {});
+        // The credential-free snapshot account launchers resume quota-stopped agents with: one
+        // atomic replace per completed pass.
+        await saveUsageSnapshot(usage);
         if (Object.keys(emails).length) {
           await updateState((s) => {
             let changed = false;
@@ -466,7 +461,8 @@ export default class UsageCard extends View {
   // One limit: label | bar | percent | when it resets. Fixed columns, so every
   // bar is the same width and the numbers line up across both tools.
   bar(t, row) {
-    const pct = row.pct == null ? null : Math.max(0, Math.min(100, row.pct));
+    const now = nowPct(row);
+    const pct = now == null ? null : Math.max(0, Math.min(100, now));
     return h_flex().id(`row-${row.key}`).h(16).gap(8).items_center().text_size(11.5)
       .tooltip(row.resets ? `${row.label}: resets ${resetWhen(row.resets)}` : `${row.label}: no limit window right now`)
       .child(div().w(46).flex_none().truncate().text_color(t.muted).child(row.label))
@@ -481,7 +477,7 @@ export default class UsageCard extends View {
     let rows = pairRows(tool, u.rows);
     if (one && rows.length > 1) rows = [rows.reduce((m, r) => ((r.pct ?? 0) > (m.pct ?? 0) ? r : m))];
     return rows.map((r) => {
-      const pct = Math.max(0, Math.min(100, r.pct ?? 0));
+      const pct = Math.max(0, Math.min(100, nowPct(r) ?? 0));
       return h_flex().flex_1().min_w(0).gap(5).items_center()
         .child(div().w(16).flex_none().text_color(t.dim).child(r.short ?? r.label))
         .child(div().flex_1().min_w(12).h(4).rounded(2).bg(t.border)
@@ -490,19 +486,19 @@ export default class UsageCard extends View {
     });
   }
 
-  // "updating…" while its numbers are being read, "not updated" when they're old and can't be.
+  // "updating…" while its numbers are being read; once they're older than a pass, how old
+  // ("updated 3h ago": an account nobody ran on since its token expired can't be asked).
   freshness(u) {
     if (u?.fetching) return "updating…";
-    if (u?.stale) return "not updated";
-    if (u?.rows?.length && u.at && Date.now() - u.at > EVERY + 60000) return "updating…";
-    return null;
+    const age = u?.rows?.length ? staleness(u) : null;
+    return age ? `updated ${age}` : null;
   }
 
   summary(g, a, u) {
     const name = g.multi ? ` · ${displayName(a, u?.who)}` : "";
     if (!u?.rows?.length) return `${TOOLS[g.tool].short}${name}: ${u?.error ?? u?.note ?? "reading usage…"}`;
     const f = this.freshness(u);
-    return `${TOOLS[g.tool].short}${name}${u.plan ? ` · ${u.plan}` : ""}: ${u.rows.map((r) => `${r.label} ${r.pct == null ? "—" : `${Math.round(r.pct)}%`}`).join(", ")}${f ? ` (${f})` : ""}`;
+    return `${TOOLS[g.tool].short}${name}${u.plan ? ` · ${u.plan}` : ""}: ${u.rows.map((r) => `${r.label} ${nowPct(r) == null ? "—" : `${Math.round(nowPct(r))}%`}`).join(", ")}${f ? ` (${f})` : ""}`;
   }
 
   // The tool's icon and its pair of limits (the active account's; its name is in the tooltip).
@@ -529,8 +525,16 @@ export default class UsageCard extends View {
         .child(div().flex_1())
         .when(Boolean(fresh), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(fresh))))
       .child(text
-        ? div().h(16).text_size(11.5).text_color(u.error ? t.blocked : t.dim).truncate().child(text)
+        ? div().id(`usage-text-${g.tool}`).h(16).text_size(11.5).text_color(u.error ? t.blocked : t.dim).truncate()
+          // A login that expired or that the service refused: a click reconnects it.
+          .when(needsLogin(u.login, u), (el) => el.cursor_pointer().tooltip("Reconnect this account").on_click(() => this.reconnect(g.active)))
+          .child(text)
         : v_flex().gap(4).children(rows.map((r, n) => this.bar(t, { ...r, key: `${g.tool}-${n}` }))));
+  }
+
+  // Settings > Accounts, then that account's sign-in.
+  reconnect(a) {
+    openOverlay({ mod: "my-settings", kind: "dialog", width: 960, height: 660, props: { section: "accounts", login: { tool: a.tool, id: a.id } } });
   }
 
   iconButton(id, icon, tip, t, action, spin) {
@@ -557,7 +561,7 @@ export default class UsageCard extends View {
           // A ring around the logo filled to the limit that matters now: Claude's 5-hour session
           // while one runs, else its week; Codex's 5 hours, else its week (pairRows' first).
           const r = pairRows(g.tool, g.au.rows)[0] ?? null;
-          const pct = r?.pct == null ? null : Math.max(0, Math.min(100, Math.round(r.pct)));
+          const pct = nowPct(r) == null ? null : Math.max(0, Math.min(100, Math.round(nowPct(r))));
           const color = pct == null ? t.dim : pct >= 90 ? t.blocked : pct >= 70 ? t.ansi3 : t.ansi2;
           // The tool's logo inside a ring filled to the limit that matters now; the number is in the tooltip.
           return h_flex().id(`rail-usage-${g.tool}`).h(34).justify_center().items_center()

@@ -117,6 +117,25 @@ export function updateState(edit) {
   return run1;
 }
 
+// accounts/usage.json: what account launchers (accounts/launch.mjs) read to pick the account a
+// quota-stopped agent resumes on. Credential-free: per account, its login state and limits, when
+// they were read, and whether they're stale or failed. Replaced on every pass of the usage card
+// (writeTextFile replaces only the text it was given, so read it first). True when written.
+export async function saveUsageSnapshot(usage) {
+  const file = `${accountsDir()}/usage.json`;
+  const text = JSON.stringify(Object.fromEntries(Object.entries(usage ?? {}).map(([key, u]) => [key,
+    { login: u.login, rows: u.rows ?? [], blocked: Boolean(u.blocked), at: u.at ?? null, stale: Boolean(u.stale), error: Boolean(u.error) }])));
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const now = await readTextFile(file).catch(() => null);
+    if (now === text) return true;
+    try {
+      await writeTextFile(file, text, now);
+      return true;
+    } catch {}
+  }
+  return false;
+}
+
 // Makes `id` the account new agents of `tool` start on. `onlyIf`: only while that id is still the
 // active one (the card's automatic switch: a person's pick made meanwhile wins). Then tells the
 // usage card, so it shows that account at once and fetches its numbers if they're due.
@@ -159,8 +178,10 @@ async function readJson(path) {
 
 // ---- logins (from the credential files' non-secret fields) ----
 
-// { state: "in" | "out" | "expired" | "apikey", plan, fresh (the access token works now), creds }
+// { state: "in" | "out" | "expired" | "apikey", plan, fresh (the access token works now), stamp, creds }
 // `creds` is what the card sends to the service; callers that only show state ignore it.
+// `stamp`: when the token it holds expires (not a secret): a new one after a login or a renewal,
+// so a sign-in can tell a new login from the one that was already there.
 // macOS keeps Claude Code's login in the Keychain instead of .credentials.json. The main
 // account's item is "Claude Code-credentials"; an account folder (CLAUDE_CONFIG_DIR) gets its own
 // item, tried as "Claude Code-credentials-<first 8 hex of sha256(folder)>" (best effort). The first
@@ -184,9 +205,10 @@ export async function readLogin(a) {
     if (!o?.accessToken && !o?.refreshToken) return { state: "out" };
     const tier = /max_(\d+x)/.exec(o.rateLimitTier ?? "")?.[1];
     const plan = [cap(o.subscriptionType), tier].filter(Boolean).join(" ");
-    if (o.refreshTokenExpiresAt && o.refreshTokenExpiresAt < Date.now()) return { state: "expired", plan };
+    const stamp = o.expiresAt ?? o.refreshTokenExpiresAt ?? null;
+    if (o.refreshTokenExpiresAt && o.refreshTokenExpiresAt < Date.now()) return { state: "expired", plan, stamp };
     const fresh = Boolean(o.accessToken) && (!o.expiresAt || o.expiresAt > Date.now() + 60000);
-    return { state: "in", plan, fresh, creds: o };
+    return { state: "in", plan, fresh, stamp, creds: o };
   }
   const auth = await readJson(`${homeOf(a)}/auth.json`);
   if (auth?.tokens?.access_token) {
@@ -195,10 +217,52 @@ export async function readLogin(a) {
     // Access tokens last 10 days; Codex renews them when it runs on that account.
     const exp = jwtClaims(auth.tokens.access_token)?.exp;
     const fresh = !exp || exp * 1000 > Date.now() + 60000;
-    return { state: "in", plan, fresh, creds: auth.tokens };
+    return { state: "in", plan, fresh, stamp: exp ?? auth.last_refresh ?? null, creds: auth.tokens };
   }
   if (auth?.OPENAI_API_KEY) return { state: "apikey" };
   return { state: "out" };
+}
+
+// A sign-in is done once the account holds a login it didn't have when the sign-in started (the
+// token's `stamp` changed): "Log in again" on an account whose old login is still on disk must
+// wait for the new one. A new account (`fresh`) is done at its first login.
+export function newLogin(login, before, fresh) {
+  return login?.state === "in" && (Boolean(fresh) || (login.stamp ?? null) !== (before ?? null));
+}
+
+export const LOGIN_TEXT = { out: "Not logged in", expired: "Login expired", apikey: "API key: no plan limits" };
+
+// One account's usage entry at the start of a pass, from its last one and its login now:
+// { entry, due } (due: ask the service now). Another identity in the folder drops the old numbers;
+// a new login or a renewed token (`stamp`) on an account whose numbers are missing, failed or
+// stale is asked at once instead of at its next turn (5 minutes after a failure).
+export function beforeFetch(prev, login, who, { tool = "", manual = false, now = Date.now() } = {}) {
+  let entry = { ...(prev ?? {}) };
+  if (who && entry.who && entry.who !== who) entry = {};
+  const renewed = login.stamp != null && login.stamp !== entry.stamp && (entry.login !== "in" || Boolean(entry.error) || Boolean(entry.stale) || !entry.rows?.length);
+  entry = { ...entry, login: login.state, plan: login.plan || entry.plan || "", who: who ?? entry.who ?? null, stamp: login.stamp ?? null, fetching: false };
+  if (login.state !== "in") return { entry: { ...entry, rows: [], at: null, error: LOGIN_TEXT[login.state] ?? "Not logged in", denied: false, note: null, stale: null }, due: false };
+  if (renewed) return { entry: { ...entry, denied: false }, due: true };
+  // Manual refresh: Codex at most once a minute; Claude only when due (its endpoint rate-limits).
+  return { entry, due: manual && tool === "codex" ? now - (entry.http ?? 0) >= 60000 : now >= (entry.next ?? 0) };
+}
+
+// A login Atrous can't use any more: none, its renewal expired, or the service refused it (401).
+// Settings offers to log in again ("Reconnect").
+export function needsLogin(login, u) {
+  return login === "out" || login === "expired" || (login === "in" && Boolean(u?.denied));
+}
+
+// A limit as it stands now: a window that has reset since it was read is empty again.
+export const nowPct = (r) => (r?.resets && r.resets <= Date.now() ? 0 : r?.pct ?? null);
+
+// How old an account's numbers are once they're older than a pass ("12m ago", "3h ago",
+// "2d ago"), or null while they're current.
+export function staleness(u) {
+  if (!u?.at) return null;
+  const m = Math.floor((Date.now() - u.at) / 60000);
+  if (!u.stale && m < 6) return null;
+  return m < 60 ? `${Math.max(m, 1)}m ago` : m < 48 * 60 ? `${Math.floor(m / 60)}h ago` : `${Math.floor(m / 1440)}d ago`;
 }
 
 // The email the account is signed in with (Claude: its .claude.json's oauthAccount; Codex: the

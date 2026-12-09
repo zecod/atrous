@@ -4,7 +4,7 @@
 //
 // Open: `mod.open my-settings` (Look), `mod.open accounts` (Accounts), or openOverlay({ mod:
 // "my-settings", kind: "dialog", width: 960, height: 660, props: { section: "usage" } }) for a
-// section. While it's open, `my-settings.section:<id>` (keys.json, `atrous do`) shows a
+// section ({ section: "accounts", login: { tool, id } } opens that account's sign-in too). While it's open, `my-settings.section:<id>` (keys.json, `atrous do`) shows a
 // section: look, machines, alerts, updates, privacy, accounts, skills, usage; `my-settings.opencode:on|off`
 // flips Privacy's OpenCode switch; `my-settings.refresh`
 // refreshes the usage numbers; `my-settings.login:<tool>:<id>` opens the login window of an added
@@ -100,7 +100,9 @@ export default class Settings extends View {
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (this.section === "usage") this.showUsage(cx); // after: it takes the keyboard
-    if (this.section === "accounts") this.showAccounts(cx);
+    // props { section: "accounts", login: { tool, id } } (the usage card's Reconnect): that sign-in too.
+    const login = props()?.login;
+    if (this.section === "accounts") this.showAccounts(cx, login?.tool && login?.id ? { tool: login.tool, id: login.id, n: ++this.loginAsk } : undefined);
     if (this.section === "skills") this.showSkills(cx);
     cx.spawn(async (cx) => {
       await this.load();
