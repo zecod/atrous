@@ -1,8 +1,8 @@
 // The sidebar's Claude Code subagent rows (fedra/home/mods/my-spaces/subagents.js): subagents and
 // in-process teammates run inside their Claude Code process, so after a /resume in a new process
-// the ones the old process left behind aren't running.
+// the ones the old process left behind aren't running. And what wakes the sidebar's git.
 import { test, expect, mock } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -36,4 +36,23 @@ test("subagents of an earlier Claude Code process aren't running", async () => {
   const mate = SA.shown(dir, now, started)[0];
   expect([mate.teammate, mate.name, SA.teamColor(mate.color)]).toEqual([true, "idle", "#a371f7"]);
   rmSync(dir, { recursive: true, force: true });
+});
+
+test("the sidebar asks git again when refs move, not when the index or objects do", () => {
+  // my-spaces/main.js imports the app's UI kit: only its refsMoved, from the source.
+  const src = readFileSync(new URL("../fedra/home/mods/my-spaces/main.js", import.meta.url), "utf8");
+  const code = src.slice(src.indexOf("const REFS"), src.indexOf("// The add-project dialog")).replace(/^export /gm, "");
+  const refsMoved = new Function(`${code}; return refsMoved;`)();
+  // Windows reports \\?\A:\Dev\app\.git\..., git names the folder A:/Dev/app/.git.
+  const win = "A:/Dev/app/.git";
+  const at = (rel: string) => `\\\\?\\A:\\Dev\\app\\.git${rel ? `\\${rel.replace(/\//g, "\\")}` : ""}`;
+  for (const rel of ["index", "index.lock", "objects/ab/cdef", "logs/HEAD", "FETCH_HEAD", "ORIG_HEAD", "worktrees/topic/index", "worktrees/topic/logs/HEAD"]) {
+    expect([rel, refsMoved(win, [at(rel)])]).toEqual([rel, false]);
+  }
+  for (const rel of ["HEAD", "refs/heads/main", "refs/remotes/origin/main", "packed-refs", "config", "worktrees/topic/HEAD", ""]) {
+    expect([rel, refsMoved(win, [at("index"), at(rel)])]).toEqual([rel, true]);
+  }
+  expect(refsMoved("/home/a/app/.git", ["/home/a/app/.git/index", "/home/a/app/.git/objects/pack/x.pack"])).toBe(false);
+  expect(refsMoved("/home/a/app/.git", ["/home/a/app/.git/refs/heads/topic"])).toBe(true);
+  expect(refsMoved("/home/a/app/.git", ["/elsewhere/file"])).toBe(true); // can't tell: look
 });
