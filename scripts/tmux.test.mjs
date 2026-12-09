@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { shellWords, teammateCommand, respawnLine, tmuxArgs, tmux } from "../fedra/home/accounts/tmux.mjs";
+import { shellWords, teammateCommand, respawnLine, tmuxArgs, tmux, replaceFile, leadOf, alive } from "../fedra/home/accounts/tmux.mjs";
 import { teammatePanes, withPath, claudeTurn, ownTurn } from "../fedra/home/accounts/launch.mjs";
 
 const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), "atrous-tmux-"));
@@ -45,6 +45,32 @@ test("Claude Code 2.1.330's teammate command: `exec env`, inside a shell's -c on
   assert.equal(respawnLine(["/bin/sh", "-c", line]), line, "the shell's line, its quotes kept");
   assert.equal(respawnLine(["/usr/bin/zsh", "-c", line]), line);
   assert.equal(respawnLine([line]), line, "before 2.1.330: the line alone");
+});
+
+test("the state file is replaced even while Windows says another process has it open", () => {
+  const dir = scratch(), from = path.join(dir, "a.tmp"), to = path.join(dir, "a.json");
+  fs.writeFileSync(from, "new");
+  let refusals = 2;
+  const busy = (a, b) => { if (refusals-- > 0) throw Object.assign(new Error("EPERM: operation not permitted, rename"), { code: "EPERM" }); fs.renameSync(a, b); };
+  replaceFile(from, to, busy);
+  assert.equal(fs.readFileSync(to, "utf8"), "new");
+  fs.writeFileSync(from, "x");
+  assert.throws(() => replaceFile(from, to, () => { throw Object.assign(new Error("nope"), { code: "ENOENT" }); }), /nope/, "other errors at once");
+  assert.ok(!fs.existsSync(from), "no temporary file left");
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+test("a teammate knows its lead's process, and whether it still runs", () => {
+  const dir = scratch();
+  assert.equal(leadOf(dir, "t5"), null, "no state yet");
+  fs.writeFileSync(path.join(dir, "claude-swarm-4242.json"), JSON.stringify({ lead: "t1", panes: { "%t5": { terminal: "t5" } } }));
+  fs.writeFileSync(path.join(dir, "claude-swarm-7.json"), "{broken");
+  fs.writeFileSync(path.join(dir, "run-t5.json"), "{}");
+  assert.equal(leadOf(dir, "t5"), 4242);
+  assert.equal(leadOf(dir, "t6"), null);
+  assert.equal(alive(process.pid), true);
+  assert.equal(alive(2 ** 22 + 12345), false, "no such process");
+  fs.rmSync(dir, { recursive: true, force: true });
 });
 
 test("tmux's command line: server, command, options and the command after --", () => {
@@ -231,9 +257,12 @@ test("a Claude Code transcript says whether its own turn runs", () => {
   // Its subagents' records and other model calls (a title) aren't its own turn.
   assert.equal(claudeTurn([reply, { ...call, isSidechain: true }, { ...tool, agentId: "a1" }, { ...call, querySource: "generate_session_title" }]), "idle");
   assert.equal(claudeTurn([JSON.stringify(ask), "{broken", JSON.stringify(call)]), "working", "JSON lines, a cut one skipped");
+  // A prompt sent after the turn ended starts the next one (its hooks run before the model call).
+  assert.equal(claudeTurn([ask, call, reply, end, ask]), "working", "a new prompt");
+  assert.equal(claudeTurn([ask, call, tool, result]), "working", "a tool's result goes back to the model");
 });
 
-test("a team lead's own turn: idle once it's over, only while it has teammates in panes", async () => {
+test("an agent's own turn: idle once it has been over a moment, whatever it handed off", async () => {
   const home = scratch(), config = path.join(home, "config"), pid = 4242, cwd = "A:\\Dev\\x.y";
   const sessionId = "019a0000-0000-7000-8000-0000000000aa";
   const transcript = path.join(config, "projects", "A--Dev-x-y", `${sessionId}.jsonl`);
@@ -241,17 +270,22 @@ test("a team lead's own turn: idle once it's over, only while it has teammates i
   fs.mkdirSync(path.join(config, "sessions"));
   fs.writeFileSync(path.join(config, "sessions", `${pid}.json`), JSON.stringify({ pid, sessionId, cwd, status: "busy" }));
   const write = (...rows) => fs.writeFileSync(transcript, rows.map(r => JSON.stringify(r)).join("\n") + "\n");
-  const team = panes => { fs.mkdirSync(path.join(home, "data", "tmux"), { recursive: true }); fs.writeFileSync(path.join(home, "data", "tmux", `claude-swarm-${pid}.json`), JSON.stringify({ panes })); };
-  const own = ownTurn({ config, home, pid });
+  let clock = 1000;
+  const own = ownTurn({ config, pid, settle: 2000, now: () => clock });
   write(row.ask, row.call, row.reply, row.end);
-  assert.equal(await own(), "", "no team: Claude Code's own report is right");
-  team({ "%t2": { terminal: "t2", name: "researcher" } });
-  assert.equal(await own(), "idle");
+  assert.equal(await own(), "", "just over: not yet (a prompt's hooks may still be running)");
+  clock += 2500;
+  assert.equal(await own(), "idle", "over, and nothing new since");
   write(row.ask, row.call, row.reply, row.end, row.peer, row.call);
   assert.equal(await own(), "", "a teammate's message started a turn");
+  clock += 5000;
+  assert.equal(await own(), "", "still running");
   write(row.ask, row.call, row.reply, row.end, row.peer, row.call, row.reply, row.hook);
+  clock += 1000;
+  assert.equal(await own(), "", "the moment starts when the change is seen");
+  clock += 2000;
   assert.equal(await own(), "idle");
-  team({});
-  assert.equal(await own(), "", "the team ended");
+  fs.rmSync(path.join(config, "sessions", `${pid}.json`));
+  assert.equal(await own(), "", "no session: Claude Code's own report stands");
   fs.rmSync(home, { recursive: true, force: true });
 });

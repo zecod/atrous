@@ -143,7 +143,22 @@ function save(dir, server, state) {
   fs.mkdirSync(dir, { recursive: true });
   const file = path.join(dir, `${server}.json`);
   fs.writeFileSync(`${file}.${process.pid}.tmp`, JSON.stringify(state));
-  fs.renameSync(`${file}.${process.pid}.tmp`, file);
+  replaceFile(`${file}.${process.pid}.tmp`, file);
+}
+
+/** fs.renameSync over an existing file, again for a few seconds while Windows refuses it (EPERM,
+ * EACCES, EBUSY: another process has the file open, a reader or a virus scanner). Without this a
+ * teammate failed to start with "EPERM: operation not permitted, rename". `rename`: for tests. */
+export function replaceFile(from, to, rename = fs.renameSync) {
+  for (let i = 0; ; i++) {
+    try { return rename(from, to); } catch (e) {
+      if (i >= 40 || !["EPERM", "EACCES", "EBUSY"].includes(e.code)) {
+        try { fs.rmSync(from, { force: true }); } catch {}
+        throw e;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20 + i * 5);
+    }
+  }
 }
 
 // Claude runs some commands at once (one teammate's name and color while the next one's pane
@@ -320,7 +335,7 @@ function commandLine(argv, { atrous = null, env = process.env, now = Date.now(),
       fs.mkdirSync(stateDir, { recursive: true });
       const file = path.join(stateDir, `run-${p.terminal}.json`);
       fs.writeFileSync(`${file}.tmp`, JSON.stringify({ line, at: now }), { mode: 0o600 });
-      fs.renameSync(`${file}.tmp`, file);
+      replaceFile(`${file}.tmp`, file);
       return ok();
     }
     case "select-pane": {
@@ -396,6 +411,32 @@ function arrange(atrous, state, lead) {
 
 // ---- the holder: what a teammate's pane runs until Claude says what goes there ----
 
+/** The process id of the lead whose team has the pane of terminal `me`: its server is named
+ * claude-swarm-<the lead Claude Code's pid>. null while no state says (the pane is new). */
+export function leadOf(dir, me) {
+  let names = [];
+  try { names = fs.readdirSync(dir); } catch { return null; }
+  for (const name of names) {
+    const m = /^claude-swarm-(\d+)\.json$/.exec(name);
+    if (!m) continue;
+    try {
+      const panes = JSON.parse(fs.readFileSync(path.join(dir, name), "utf8")).panes ?? {};
+      if (Object.values(panes).some((p) => p?.terminal === me)) return Number(m[1]);
+    } catch {}
+  }
+  return null;
+}
+
+export function alive(pid) {
+  try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
+}
+
+// A teammate and what it started (its MCP servers, its shells).
+function endTree(child) {
+  if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
+  else child.kill("SIGTERM");
+}
+
 async function hold() {
   const me = process.env.ATC_TERMINAL_ID;
   const file = path.join(DIR, `run-${me}.json`);
@@ -409,8 +450,15 @@ async function hold() {
       try { cmd = teammateCommand(job.line); } catch (e) { console.error(`Couldn't start the teammate: ${e.message}`); return 1; }
       return await new Promise((resolve) => {
         const child = spawn(cmd.argv[0], cmd.argv.slice(1), { cwd: cmd.cwd ?? process.cwd(), env: { ...process.env, ...cmd.env }, stdio: "inherit" });
-        child.on("error", (e) => { console.error(`Couldn't start the teammate: ${e.message}`); resolve(1); });
-        child.on("exit", (code) => resolve(code ?? 1));
+        // A lead that ended without shutting its team down (it crashed, was killed, or its
+        // terminal closed) leaves no one to talk to: the teammate ends too, and its pane closes.
+        let lead = null;
+        const watch = setInterval(() => {
+          lead ??= leadOf(DIR, me);
+          if (lead && !alive(lead)) { clearInterval(watch); endTree(child); }
+        }, 2000);
+        child.on("error", (e) => { clearInterval(watch); console.error(`Couldn't start the teammate: ${e.message}`); resolve(1); });
+        child.on("exit", (code) => { clearInterval(watch); resolve(code ?? 1); });
       });
     }
     if (waited > 120_000) { console.error("Claude Code didn't send this teammate's command."); return 1; }

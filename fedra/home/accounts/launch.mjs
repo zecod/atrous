@@ -212,8 +212,9 @@ const rowText = row => {
  * Whether a Claude Code session's own turn (its main thread, not its subagents or teammates) is
  * running, from its transcript's lines (file order, JSON text or parsed): "working", "idle", or
  * null when none of them says. The last of these decides: a model call (`api-request`, main
- * thread) or a reply that goes on (tool use) is working; a reply that ends the turn, the turn's
- * end (`stop_hook_summary`, `turn_duration`) or an interruption is idle.
+ * thread), a reply that goes on (tool use) or anything the session was sent (a prompt, a tool's
+ * result, a message: its hooks may run before the model is called) is working; a reply that
+ * ends the turn, the turn's end (`stop_hook_summary`, `turn_duration`) or an interruption is idle.
  */
 export function claudeTurn(lines) {
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -225,7 +226,7 @@ export function claudeTurn(lines) {
       if (String(row.querySource ?? "repl_main_thread").startsWith("repl_main_thread")) return "working";
     } else if (row.type === "assistant") {
       return row.isApiErrorMessage || TURN_OVER.has(row.message?.stop_reason) ? "idle" : "working";
-    } else if (row.type === "user" && /^\[Request interrupted by user/.test(rowText(row))) return "idle";
+    } else if (row.type === "user") return /^\[Request interrupted by user/.test(rowText(row)) ? "idle" : "working";
   }
   return null;
 }
@@ -247,25 +248,26 @@ async function transcriptTurn(file) {
 }
 
 /**
- * Agent teams: Claude Code counts a teammate in a pane of its own as never idle (2.1.322 gives
- * only in-process teammates that flag), so a lead reports `working` (OSC 7501) for as long as
- * its team lives. While the Claude Code with process id `pid` (config folder `config`) has
- * teammates in panes (tmux.mjs's state in <home>/data/tmux), each call says "idle" once its own
- * turn is over (its transcript), else "". The app shows such a lead idle (`atrous.own-turn`).
+ * Whether a Claude Code's own turn is over while it still reports itself working. Claude Code
+ * counts work it handed off as its own: subagents and workflows in the background, and teammates
+ * in panes, which it never counts as idle (2.1.322-2.1.330). So it reports `working` (OSC 7501)
+ * while they run, even waiting at its prompt. Each call reads the transcript of the Claude Code
+ * with process id `pid` (config folder `config`, its session in <config>/sessions/<pid>.json) and
+ * says "idle" once its own turn has been over for `settle` ms (a prompt's hooks run before the
+ * prompt shows there), else "". The app shows a `working` agent with atrous.own-turn=idle as
+ * idle; any other report of its own is shown as it is.
  */
-export function ownTurn({ config, home, pid }) {
-  let seen = null, last = null;
+export function ownTurn({ config, pid, settle = 2000, now = Date.now }) {
+  let seen = null, last = null, since = 0;
   return async () => {
-    const panes = (await readJson(path.join(home, "data", "tmux", `claude-swarm-${pid}.json`)))?.panes;
-    if (!panes || !Object.keys(panes).length) return "";
     const info = await readJson(path.join(config, "sessions", `${pid}.json`));
     if (!UUID.test(info?.sessionId ?? "") || typeof info.cwd !== "string") return "";
     const file = path.join(config, "projects", info.cwd.replace(/[^A-Za-z0-9]/g, "-"), `${info.sessionId}.jsonl`);
     const stat = await fs.stat(file).catch(() => null);
     if (!stat) return "";
     const key = `${file}\0${stat.size}\0${stat.mtimeMs}`;
-    if (key !== seen) { seen = key; last = await transcriptTurn(file); }
-    return last === "idle" ? "idle" : "";
+    if (key !== seen) { seen = key; since = now(); last = await transcriptTurn(file); }
+    return last === "idle" && now() - since >= settle ? "idle" : "";
   };
 }
 
@@ -385,9 +387,9 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
       // atrous.peer label, so Atrous and other agents can reach it by that name. Followed
       // while it runs (/rename changes it); a launcher that isn't the CLI itself has no file.
       const peerFile = tool === "claude" && running.child.pid ? path.join(home, "sessions", `${running.child.pid}.json`) : null;
-      // An agent team's lead: whether its own turn is over (atrous.own-turn), which Claude Code's
-      // report can't say while it has teammates in panes.
-      const own = team && running.child.pid ? ownTurn({ config: home, home: path.dirname(accounts), pid: running.child.pid }) : null;
+      // Whether its own turn is over (atrous.own-turn), which Claude Code's report can't say while
+      // work it handed off runs: teammates in panes, subagents in the background.
+      const own = tool === "claude" && interactive && terminal && running.child.pid ? ownTurn({ config: home, pid: running.child.pid }) : null;
       let exited = false, result;
       running.done.then(value => { exited = true; result = value; });
       const currentGeneration = ++generation;
