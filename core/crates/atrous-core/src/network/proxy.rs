@@ -106,10 +106,8 @@ pub(crate) fn parse_proxy_url(raw: &str) -> Option<ProxySpec> {
     let normalized = if trimmed.contains("://") { trimmed.to_string() } else { format!("http://{trimmed}") };
     let (https, rest) = if let Some(r) = normalized.strip_prefix("https://") {
         (true, r)
-    } else if let Some(r) = normalized.strip_prefix("http://") {
-        (false, r)
     } else {
-        return None;
+        (false, normalized.strip_prefix("http://")?)
     };
     let authority = rest.split(['/', '?', '#']).next()?;
     let (userinfo, hostport) = match authority.rsplit_once('@') {
