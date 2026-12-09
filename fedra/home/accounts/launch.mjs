@@ -6,7 +6,7 @@ import os from "node:os";
 import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
-import { binding, chooseAccount, claudeRecord, claudeQuotaRecord, codexRecord, quotaMessage, resumeArgs, UUID } from "./handoff.mjs";
+import { binding, chooseAccount, claudeRecord, claudeQuotaRecord, codexRecord, quotaMessage, recovered, resumeArgs, UUID } from "./handoff.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
@@ -35,6 +35,18 @@ async function executable(tool, command) {
     ? { command: process.execPath, prefix: [plan.npm] } : { command: plan.npm, prefix: [] };
   if (/\.ps1$/i.test(command)) return { command: "powershell.exe", prefix: ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", command] };
   throw new Error(`Use the ${tool} PowerShell launcher or executable instead of a cmd shim`);
+}
+
+/** Ends a CLI and what it started (Windows: the whole process tree; npm's codex.js runs the real
+ * codex.exe as its child). */
+export function stopTree(child, platform = process.platform) {
+  if (!child?.pid || child.exitCode !== null) return;
+  if (platform === "win32") {
+    spawn("taskkill", ["/pid", String(child.pid), "/T", "/F"], { stdio: "ignore", windowsHide: true }).once("error", () => child.kill());
+    return;
+  }
+  child.kill("SIGTERM");
+  setTimeout(() => { if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL"); }, 3000).unref();
 }
 
 function start(exe, args, env, cwd) {
@@ -164,6 +176,30 @@ const sameDir = (a, b, platform) => {
 /** Shipped skills no agent gets any more: still in <home>/skills so their install.mjs can take
  * old links away (my-chrome). atrous-browser: agents test pages with Playwright instead. */
 export const RETIRED_SKILLS = new Set(["atrous-browser"]);
+
+/**
+ * `atrous.resume` (docs/labels.md: the argv the core runs when this terminal comes back after its
+ * core was lost) made exact: the app writes the agent's "newest conversation in this folder" form
+ * (Claude Code `--continue`, Codex `resume --last`), which brings every agent of a folder back on
+ * the same conversation. This one's session ID instead, in the same wrapper (the words of a
+ * PowerShell `& '…' '…'` line, or argv words), or null when it has neither form.
+ */
+export function exactResume(argv, tool, session) {
+  if (!UUID.test(session ?? "") || !Array.isArray(argv)) return null;
+  const [from, to] = tool === "codex" ? [["resume", "--last"], ["resume", session]] : [["--continue"], ["--resume", session]];
+  const out = [...argv];
+  for (let i = 0; i < out.length; i++) {
+    if (from.every((w, k) => out[i + k] === w)) { out.splice(i, from.length, ...to); return out; }
+  }
+  const quoted = words => words.map(w => `'${w}'`).join(" ");
+  for (let i = 0; i < out.length; i++) {
+    if (typeof out[i] === "string" && out[i].startsWith("& ") && out[i].endsWith(` ${quoted(from)}`)) {
+      out[i] = `${out[i].slice(0, -quoted(from).length)}${quoted(to)}`;
+      return out;
+    }
+  }
+  return null;
+}
 
 /**
  * Fedra's agent skills (<home>/skills: atrous-agents) for a Claude Code started
@@ -307,7 +343,7 @@ async function claudeQuota(session, home) {
   return false;
 }
 
-export async function supervise({ tool, command, args, accounts = HERE, env = process.env, interactive = Boolean(process.stdin.isTTY), executor, control }) {
+export async function supervise({ tool, command, args, accounts = HERE, env = process.env, interactive = Boolean(process.stdin.isTTY), executor, control, grace = 8000 }) {
   if (!VAR[tool]) throw new Error("Unknown account tool");
   const exe = executor ?? await executable(tool, command);
   const atc = env.ATC_BIN || "atc";
@@ -321,6 +357,14 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
   const label = async (name, value) => {
     if (terminal) await core(["label", terminal, `${name}=${value}`]);
   };
+  // How the core brings this terminal back after a reboot (atrous.resume): made exact once the
+  // session is known, for a conversation in the terminal's own folder (it comes back there).
+  const startCwd = process.cwd();
+  let resumeLabel = null, resumeFor = null;
+  if (terminal) {
+    const got = await core(["get", terminal, "--json"]).catch(() => null);
+    try { resumeLabel = JSON.parse(JSON.parse(got?.text ?? "")?.labels?.["atrous.resume"] ?? "null"); } catch {}
+  }
   let st = await state();
   let account = st?.accounts?.find(a => a.tool === tool && a.id === st.active?.[tool]);
   if (account?.pending || !await valid(account)) account = { tool, id: "default" };
@@ -336,8 +380,10 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
     for (;;) {
       const home = homeFor(account);
       if (account.id !== "default") {
+        // Its copies of the main settings: a refresh that fails (a file held open) leaves the
+        // ones it has, never the agent unstarted.
         const synced = await capture(process.execPath, [path.join(accounts, "profile.mjs"), "sync", tool, home], env);
-        if (synced.code !== 0) throw new Error(`Couldn't refresh account ${title(account)}`);
+        if (synced.code !== 0) console.log(`Atrous: couldn't refresh the settings of account ${title(account)}; it starts with the ones it has.`);
         console.log(`Atrous account: ${title(account)}`);
       }
       await label("atrous-account", `${tool}:${account.id}`);
@@ -444,10 +490,23 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
             await label("atrous.account.handoff", JSON.stringify({ ...pendingNotice, phase: "resumed" }));
             pendingNotice = null;
           }
+          if (session && session.id !== resumeFor && resumeLabel && sameDir(session.cwd, startCwd, process.platform)) {
+            resumeFor = session.id;
+            const exact = exactResume(resumeLabel, tool, session.id);
+            if (exact && !exited) await label("atrous.resume", JSON.stringify(exact));
+          }
         }
         if (quota && session && (tool === "codex" || await claudeQuota(session, home))) {
           st = await state(); const snapshot = await usage();
           const model = quota.model || session.model;
+          // Its own account has room again (a check since the error says so): it stays, and
+          // another account freeing up (a login, a reset) never moves it.
+          if (recovered(tool, snapshot?.[`${tool}:${account.id}`], quota.at, model, st?.auto?.threshold)) {
+            quota = null;
+            if (announced) { announced = false; await label("atrous.account.handoff", ""); }
+            await sleep(500);
+            continue;
+          }
           const next = chooseAccount(st, snapshot, tool, account.id, failed, model);
           if (next && await valid(next)) {
             const resumed = resumeArgs(tool, args, session.id, session.cwd, model);
@@ -456,20 +515,23 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
               const latest = await state();
               const stillLinked = latest?.accounts?.some(a => a.tool === tool && a.id === next.id && a.dir === next.dir && !a.pending);
               if (!stillLinked || latest.auto?.enabled === false || latest.auto?.resume === false) { await sleep(500); continue; }
-              const sync = next.id === "default" ? { code: 0 } : await capture(process.execPath, [path.join(accounts, "profile.mjs"), "sync", tool, next.dir], env);
-              if (sync.code !== 0) break;
               if (exited || stopped) break;
               failed.set(account.id, { at: Date.now(), resets: binding(tool, snapshot?.[`${tool}:${account.id}`], model).resets });
               await label("atrous.account.handoff", JSON.stringify({ id: `${runId}-${currentGeneration}`, phase: "switching", tool, from: account.id, to: next.id, name: title(next) }));
               if (exited || stopped) break;
               // Use the TUI's exit shortcut. Ctrl+C can reach the parent Node/npm shim when
               // Windows restores console mode during shutdown and cancel the handoff itself.
-              // If the CLI doesn't exit, leave it alone rather than starting a second writer.
               await core(["keys", terminal, "ctrl+d"]);
               await Promise.race([running.done, sleep(350)]);
               if (!exited) await core(["keys", terminal, "ctrl+d"]);
-              await Promise.race([running.done, sleep(4000)]);
+              await Promise.race([running.done, sleep(grace)]);
+              // A CLI that doesn't take the keys (a dialog open, text left in its input) would
+              // stay on the exhausted account: its turn ended on the quota error and its
+              // conversation is saved, so it is ended. Never a second writer: the resume waits
+              // for it to be gone.
+              if (!exited && !stopped) { stopTree(running.child); await Promise.race([running.done, sleep(5000)]); }
               if (exited && !stopped) handoff = { next, resumed };
+              else await label("atrous.account.handoff", "");
               break;
             }
           } else if (!announced && st && st.auto?.enabled !== false && st.auto?.resume !== false) {
