@@ -17,39 +17,13 @@
 # Tests (the native screenshot test too) run only in ci.yml: a tag publishes
 # once ci.yml has passed for its commit.
 name: build and release
-# Master pushes only build (to keep the cache warm); tags publish.
+# Manual runs only build; tags publish.
 run-name: ${{ github.ref_type == 'tag' && format('release {0}', github.ref_name) || format('build {0}', github.ref_name) }}
 
+# Only a tag (a release) or a manual run builds here: master pushes cost no Actions minutes.
 on:
   push:
     tags: ["v*"]
-    branches: [master]
-    paths:
-      - Cargo.lock
-      - Cargo.toml
-      - vendor/**
-      - crates/**
-      - core/Cargo.lock
-      - core/Cargo.toml
-      - core/crates/**
-      - core/vendor/**
-      - core/scripts/mac-bundle
-      - core/scripts/mac-sign
-      - core/scripts/fetch-conpty.ps1
-      - scripts/package
-      - scripts/stage-core
-      - scripts/notices.*
-      - tests/notices.rs
-      - about.toml
-      - licenses/**
-      - LICENSE
-      - THIRD-PARTY-NOTICES
-      - scripts/mac-sign
-      - scripts/macos-entitlements.plist
-      - scripts/mac-dmg
-      - distribution/macos/dmg/**
-      - scripts/ci-sources
-      - .github/workflows/release.yml
   # Builds only; publishing needs a tag.
   workflow_dispatch:
 

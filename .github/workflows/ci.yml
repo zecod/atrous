@@ -4,11 +4,10 @@
 # caches can't evict the ones everybody restores. setup-zig caches separately.
 name: ci
 
+# Manual only (Actions → ci → Run workflow), to spend no Actions minutes on
+# pushes and PRs: run `just check` locally before merging.
 on:
-  push:
-    branches: [master]
-  # No paths-ignore here: CI is required to merge, so every PR needs it.
-  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -53,8 +52,8 @@ jobs:
       - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
-      - name: Account handoff tests
-        run: node --test scripts/accounts.test.mjs
+      - name: Account handoff, agent team and skill tests
+        run: node --test scripts/accounts.test.mjs scripts/tmux.test.mjs scripts/skills.test.mjs
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2.2.1
         with:
           version: ${{ env.ZIG_VERSION }}
@@ -138,6 +137,12 @@ jobs:
       - name: Browser helper regressions
         if: matrix.platform == 'linux-x86_64'
         run: ~/.bun/bin/bun test scripts/browser.test.ts
+      - name: Split layout regressions
+        if: matrix.platform == 'linux-x86_64'
+        run: ~/.bun/bin/bun test scripts/snap.test.ts
+      - name: Sidebar subagent regressions
+        if: matrix.platform == 'linux-x86_64'
+        run: ~/.bun/bin/bun test scripts/subagents.test.ts
 
   # atrous-core (core/, its own workspace): clippy and tests on each platform,
   # as its own repository ran them before it moved in.
