@@ -285,6 +285,8 @@ test("an agent's own turn: idle once it has been over a moment, whatever it hand
   assert.equal(await own(), "", "the moment starts when the change is seen");
   clock += 2000;
   assert.equal(await own(), "idle");
+  fs.writeFileSync(path.join(config, "sessions", `${pid}.json`), JSON.stringify({ pid, sessionId, cwd, status: "idle" }));
+  assert.equal(await own(), "", "it says idle itself: its own report stands");
   fs.rmSync(path.join(config, "sessions", `${pid}.json`));
   assert.equal(await own(), "", "no session: Claude Code's own report stands");
   fs.rmSync(home, { recursive: true, force: true });

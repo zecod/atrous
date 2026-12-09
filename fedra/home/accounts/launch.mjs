@@ -298,6 +298,8 @@ export function ownTurn({ config, pid, settle = 2000, now = Date.now }) {
   return async () => {
     const info = await readJson(path.join(config, "sessions", `${pid}.json`));
     if (!UUID.test(info?.sessionId ?? "") || typeof info.cwd !== "string") return "";
+    // Its registry says what it reports: idle needs no transcript read.
+    if (info.status === "idle") return "";
     const file = path.join(config, "projects", info.cwd.replace(/[^A-Za-z0-9]/g, "-"), `${info.sessionId}.jsonl`);
     const stat = await fs.stat(file).catch(() => null);
     if (!stat) return "";
