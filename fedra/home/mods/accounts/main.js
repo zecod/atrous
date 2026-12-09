@@ -23,7 +23,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { props, openOverlay, closeOverlay, theme, core, home, exec, window, run } from "atrous";
-import { TOOLS, keyOf, currentState, updateState, setActive, readLogin, readEmail, displayName, accountsDir } from "./accounts-core.js";
+import { TOOLS, keyOf, currentState, updateState, setActive, readLogin, readEmail, displayName, accountsDir, newLogin } from "./accounts-core.js";
 
 const I = (name) => `mods/accounts/${name}.svg`;
 const loginName = (tool, id) => `login-${tool}-${id}`.slice(0, 32);
@@ -105,10 +105,12 @@ export default class Accounts extends View {
   // Follows the account's running sign-in, or starts one.
   async start() {
     const a = this.account();
-    if (!a?.dir) return this.fail("This account isn't there anymore.");
+    if (!a || (a.id !== "default" && !a.dir)) return this.fail("This account isn't there anymore.");
     this.phase = "starting";
     this.url = null;
     this.screen = "";
+    // Log in again: the login on disk now isn't the new one (it may still look valid).
+    this.before = this.fresh ? null : (await readLogin(a).catch(() => ({})))?.stamp ?? null;
     const live = await this.liveTerminals();
     if (live === null) return this.fail("atrous-core didn't answer. Try again in a moment.");
     const mine = live.find((t) => t.name === loginName(a.tool, a.id));
@@ -124,7 +126,8 @@ export default class Accounts extends View {
       ? ["powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", `${accountsDir()}/login.ps1`]
       : ["sh", `${accountsDir()}/login.sh`];
     try {
-      const r = await core(["run", "--bg", "--json", "--no-parent", "--no-notify", "--name", loginName(a.tool, a.id), "--cwd", home(), "--", ...script, a.tool, a.dir]);
+      // The main account: "default" (login.ps1 / login.sh leave CLAUDE_CONFIG_DIR / CODEX_HOME as they are).
+      const r = await core(["run", "--bg", "--json", "--no-parent", "--no-notify", "--name", loginName(a.tool, a.id), "--cwd", home(), "--", ...script, a.tool, a.id === "default" ? "default" : a.dir]);
       if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
       this.address = JSON.parse(r.stdout).address;
       this.phase = "waiting";
@@ -154,10 +157,11 @@ export default class Accounts extends View {
           const at = text.lastIndexOf("Paste code here");
           this.codeError = at >= 0 && /invalid code|invalid_grant|expired/i.test(text.slice(at)) ? "That code didn't work. Copy the whole code from the page and paste it again." : null;
         }
-        if (login?.state === "in") await this.succeed(a, login);
+        if (newLogin(login, this.before, this.fresh)) await this.succeed(a, login);
         else if (this.phase === "waiting" && g && g.state !== "live") {
           const again = await readLogin(a).catch(() => ({ state: "out" }));
-          if (again.state === "in") await this.succeed(a, again);
+          // Not its exit code: `auth status` also passes on the old login a cancelled one leaves.
+          if (newLogin(again, this.before, this.fresh)) await this.succeed(a, again);
           else this.fail(reasonFrom(this.screen, this.tool));
         }
       } finally {

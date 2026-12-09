@@ -1,7 +1,10 @@
 // Settings > Accounts: more than one Claude Code / Codex login, like profiles. One card per tool:
 // a row per account (avatar, name and email, plan, its two limits that matter now, a radio for the
 // one new agents start on, a "..." menu for Rename / Log in again / Remove), and a dashed row to
-// add one. Below, the automatic-switching setting.
+// add one. Below, the automatic-switching setting. An account whose login expired or that the
+// service refused (the usage card's 401), the main one included, gets a Reconnect button: the
+// sign-in runs for that account's folder only. Numbers older than a pass show their age.
+// Opening the page asks the usage card for numbers that are due.
 //
 // State: accounts/state.json through accounts-core.js (same file in mods/usage-card): this page
 // draws from shared "accounts.state" and "accounts.usage" (the usage card's numbers; this page
@@ -24,7 +27,7 @@
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, Popover } from "gpui-base";
 import { exec, core, theme, shared, terminals, openOverlay, run } from "atrous";
-import { TOOLS, TOOL_KEYS, keyOf, readState, updateState, publish, currentState, setActive, accountsOf, activeOf, readLogin, readEmail, pairRows, displayName, accountsDir } from "./accounts-core.js";
+import { TOOLS, TOOL_KEYS, keyOf, readState, updateState, publish, currentState, setActive, accountsOf, activeOf, readLogin, readEmail, pairRows, displayName, accountsDir, newLogin, needsLogin, nowPct, staleness } from "./accounts-core.js";
 
 const I = (name) => `mods/my-settings/${name}.svg`;
 const SPINNER = "mods/workspace-chrome/spinner.svg";
@@ -73,6 +76,8 @@ export class AccountsPage extends View {
     this.loginSeen = this.p.login?.n;
     this.wantLogin = this.p.login ?? null; // my-settings.login:<tool>:<id>, opened by the next poll
     this.load(cx);
+    // Numbers as of now, not as of the last pass: the usage card asks for those that are due.
+    run("usage-card.refresh");
     cx.timer.every(2000, (cx) => this.poll(cx));
   }
 
@@ -126,7 +131,7 @@ export class AccountsPage extends View {
         if (email && email !== a.email) emails[key] = email;
         if (a.pending && login.state === "in") finished.push(key);
         const t = this.liveLogin(a, live);
-        if (t && !this.logins[key]) this.logins[key] = { address: t.address, since: Date.now(), fresh: Boolean(a.pending) };
+        if (t && !this.logins[key]) this.logins[key] = { address: t.address, since: Date.now(), fresh: Boolean(a.pending), before: login.stamp ?? null };
       }
       this.loaded = true;
       if (Object.keys(emails).length || finished.length) {
@@ -151,7 +156,7 @@ export class AccountsPage extends View {
       const w = this.wantLogin;
       this.wantLogin = null;
       const a = currentState().accounts.find((x) => x.tool === w.tool && x.id === w.id);
-      if (a && a.id !== "default" && a.dir) cx.spawn(async (cx) => this.startLogin(a, Boolean(a.pending), cx));
+      if (a && (a.id === "default" || a.dir)) cx.spawn(async (cx) => this.startLogin(a, Boolean(a.pending), cx));
       return;
     }
     if (Object.keys(this.logins).length) {
@@ -180,7 +185,8 @@ export class AccountsPage extends View {
     if (t) { L.address = t.address; L.seen = true; }
     if (!L.done) {
       const login = await readLogin(a).catch(() => ({ state: "out" }));
-      if (login.state === "in") {
+      // Log in again: the login that was there doesn't count, only a new one.
+      if (newLogin(login, L.before, L.fresh)) {
         L.done = true;
         const email = await readEmail(a).catch(() => null);
         this.info[key] = { state: "in", plan: login.plan ?? "", email };
@@ -246,7 +252,9 @@ export class AccountsPage extends View {
     const key = keyOf(a);
     this.menu = null;
     const L = this.logins[key];
-    this.logins[key] = { address: L?.address ?? null, seen: L?.seen ?? false, since: Date.now(), fresh: Boolean(fresh || a.pending), done: false };
+    // The login on disk now (a sign-in already running keeps the one from its start).
+    const before = L && !L.done ? L.before : (await readLogin(a).catch(() => ({})))?.stamp ?? null;
+    this.logins[key] = { address: L?.address ?? null, seen: L?.seen ?? false, since: Date.now(), fresh: Boolean(fresh || a.pending), done: false, before };
     openOverlay({ mod: "accounts", kind: "dialog", modal: true, width: 480, props: { role: "signin", tool: a.tool, id: a.id, fresh: Boolean(fresh || a.pending) } });
     cx.notify();
   }
@@ -425,9 +433,15 @@ export class AccountsPage extends View {
       return box.child(div().text_size(11.5).text_color(t.dim).truncate().child(text));
     }
     const color = (p) => (p >= 90 ? t.blocked : p >= 70 ? t.ansi3 : t.accent);
-    const tip = (u.rows ?? []).map((r) => `${r.label} ${Math.round(r.pct ?? 0)}%`).join(" · ") + (u.fetching ? " · updating…" : u.stale ? " · not updated" : "");
-    return box.tooltip(tip).when(Boolean(u.fetching || u.stale), (el) => el.opacity(0.6)).children(rows.map((r) => {
-      const pct = Math.max(0, Math.min(100, r.pct ?? 0));
+    // Numbers older than a pass aren't shown as current: dimmed, with their age (a window that
+    // reset since shows empty).
+    const age = staleness(u);
+    const tip = (u.rows ?? []).map((r) => `${r.label} ${Math.round(nowPct(r) ?? 0)}%`).join(" · ")
+      + (u.fetching ? " · updating…" : age ? ` · read ${age}${u.note ? `; ${u.note.toLowerCase()}` : ""}` : "");
+    return box.tooltip(tip).when(Boolean(u.fetching || age), (el) => el.opacity(0.6))
+      .when(Boolean(age) && !u.fetching, (el) => el.child(div().h(12).text_size(10.5).text_color(t.dim).truncate().child(`Updated ${age}`)))
+      .children(rows.map((r) => {
+      const pct = Math.max(0, Math.min(100, nowPct(r) ?? 0));
       return h_flex().h(12).gap(7).items_center().text_size(11)
         .child(div().w(30).flex_none().text_color(t.dim).child(r.label))
         .child(div().flex_1().h(4).rounded(2).bg(t.border)
@@ -441,8 +455,8 @@ export class AccountsPage extends View {
     const item = (id, label, onClick, danger) => div().id(id).px(10).py(6).rounded(6).cursor_pointer().text_size(13)
       .text_color(danger ? t.blocked : t.foreground).hover((s) => s.bg(t.hover)).on_click(onClick).child(label);
     const items = [item(`ac-m-rename-${key}`, "Rename", (_e, cx) => this.startRename(a, cx))];
+    items.push(item(`ac-m-login-${key}`, "Log in again", (_e, cx) => cx.spawn(async (cx) => this.startLogin(a, false, cx))));
     if (a.id !== "default") {
-      items.push(item(`ac-m-login-${key}`, "Log in again", (_e, cx) => cx.spawn(async (cx) => this.startLogin(a, false, cx))));
       items.push(div().my(3).h(1).bg(t.border));
       items.push(item(`ac-m-remove-${key}`, "Remove…", (_e, cx) => { this.menu = null; this.edit = { key, action: "remove" }; cx.notify(); }, true));
     }
@@ -475,7 +489,7 @@ export class AccountsPage extends View {
     else if (unfinished) second = div().text_size(12).text_color(t.dim).child("The sign-in didn't finish");
     else if (checking) second = h_flex().gap(6).items_center().child(this.spinner(t)).child(div().text_size(12).text_color(t.muted).child("Checking…"));
     else if (login && !login.done) second = h_flex().gap(6).items_center().child(this.spinner(t)).child(div().text_size(12).text_color(t.muted).child("Logging in…"));
-    else if (info.state === "expired") second = div().text_size(12).text_color(t.blocked).child(email ? `${email} · login expired` : "Login expired");
+    else if (info.state === "expired" || (info.state === "in" && u?.denied)) second = div().text_size(12).text_color(t.blocked).child(email ? `${email} · login expired` : "Login expired");
     else if (info.state === "out" && !a.pending) second = div().text_size(12).text_color(t.dim).child("Not logged in");
     else {
       const bits = [name !== email ? email : null, running ? `${running} agent${running === 1 ? "" : "s"} running` : null].filter(Boolean);
@@ -513,8 +527,11 @@ export class AccountsPage extends View {
       right.child(this.smallButton(t, `ac-discard-${key}`, "Discard", (_e, cx) => cx.spawn(async (cx) => { await this.discard(a, cx); cx.notify(); })))
         .child(this.smallButton(t, `ac-finish-${key}`, "Finish login", (_e, cx) => cx.spawn(async (cx) => this.startLogin(a, true, cx)), "primary"));
     } else {
-      if (a.id !== "default" && (info.state === "out" || info.state === "expired") && !login) {
-        right.child(this.smallButton(t, `ac-relogin-${key}`, "Log in", (_e, cx) => cx.spawn(async (cx) => this.startLogin(a, false, cx)), "primary"));
+      // Expired, refused by the service (401) or logged out, the main account included: log in
+      // to this account again. Only its own folder changes; agents on other accounts go on.
+      // (A main account never logged in has "Log in again" in its menu: the tool may not be used.)
+      if (needsLogin(info.state ?? u?.login, u) && !(a.id === "default" && info.state === "out") && !login) {
+        right.child(this.smallButton(t, `ac-relogin-${key}`, info.state === "out" ? "Log in" : "Reconnect", (_e, cx) => cx.spawn(async (cx) => this.startLogin(a, false, cx)), "primary"));
       }
       right.child(this.moreMenu(t, a)).child(this.radio(t, key, active, pickable ? (_e, cx) => this.use(a, cx) : null));
     }

@@ -18,6 +18,7 @@ if (tool === "claude") {
   await fs.writeFile(path.join(home, "sessions", `${process.pid}.json`), JSON.stringify({ pid: process.pid, name: resumed ? "fixture-peer-2" : "fixture-peer", nameSource: "derived" }));
 }
 const hard = env.FIXTURE_MODE !== "transient";
+const quiet = ["manual", "relabel"].includes(env.FIXTURE_MODE); // no quota error
 const message = hard ? "You've hit your usage limit. Try again later." : "Rate limit reached, retry shortly";
 if (tool === "codex") {
   const dir = path.join(home, "sessions", "2026", "11", "06");
@@ -26,7 +27,7 @@ if (tool === "codex") {
   const log = args.find(a => a.startsWith("log_dir="));
   if (log) {
     const line = (session, text) => `2026-11-06T12:00:00Z INFO session_loop{thread_id=${session}}: codex_core::session${text === "new" ? "" : "::turn"}: ${text}\n`;
-    await fs.writeFile(path.join(JSON.parse(log.slice(8)), "codex-tui.log"), line(other, "new") + line(other, "Turn error: You've hit your usage limit.") + line(id, "new") + (resumed || env.FIXTURE_MODE === "manual" ? "" : line(id, `Turn error: ${message}`)));
+    await fs.writeFile(path.join(JSON.parse(log.slice(8)), "codex-tui.log"), line(other, "new") + line(other, "Turn error: You've hit your usage limit.") + line(id, "new") + (resumed || quiet ? "" : line(id, `Turn error: ${message}`)));
   }
 } else {
   const transcript = path.join(home, "projects", "fixture", `${id}.jsonl`);
@@ -36,16 +37,17 @@ if (tool === "codex") {
   if (file) {
     const settings = JSON.parse(await fs.readFile(file, "utf8"));
     await record({ type: "settings", preserved: settings.fixture, hooks: settings.hooks.SessionStart.length });
-    for (const event of ["SessionStart", ...(resumed || env.FIXTURE_MODE === "manual" ? [] : ["StopFailure"])]) {
+    for (const event of ["SessionStart", ...(resumed || quiet ? [] : ["StopFailure"])]) {
       const hook = settings.hooks[event].at(-1).hooks[0];
       const result = spawnSync(hook.command, hook.args, { env, input: JSON.stringify({ hook_event_name: event, session_id: id, cwd: sessionCwd, transcript_path: transcript, error: "rate_limit", error_details: message }), encoding: "utf8", windowsHide: true });
       if (result.status !== 0) throw new Error(result.stderr);
     }
   }
 }
-if (!resumed && !["manual", "transient", "unavailable", "disabled"].includes(env.FIXTURE_MODE)) {
-  for (let i = 0; i < 150; i++) {
-    try { await fs.access(path.join(root, "stop")); break; } catch {}
+if (!resumed && !["manual", "relabel", "transient", "unavailable", "disabled"].includes(env.FIXTURE_MODE)) {
+  // stubborn: a CLI that doesn't take the exit keys; recovered: one nobody stops, ending by itself.
+  for (let i = 0; i < (env.FIXTURE_MODE === "recovered" ? 40 : 150); i++) {
+    if (env.FIXTURE_MODE !== "stubborn") try { await fs.access(path.join(root, "stop")); break; } catch {}
     await new Promise(r => setTimeout(r, 100));
   }
 } else await new Promise(r => setTimeout(r, 1700));

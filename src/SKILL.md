@@ -28,9 +28,14 @@ With automatic switching and "Resume running agents after a quota limit" enabled
 new interactive launches through Atrous can resume their exact saved conversation
 on another linked account after a confirmed quota error. The warning threshold
 does not interrupt work. Claude Code requires 2.1.318 or newer; unsupported launch
-modes keep their original behavior. Manual exits never trigger a handoff.
+modes keep their original behavior. Manual exits never trigger a handoff; a CLI that
+ignores its exit keys during a handoff is ended before the resume. An agent whose own
+account shows room again after the error stays on it. Settings > Accounts offers
+Reconnect for an account whose login expired or was refused; it changes only that account.
 The terminal's `atrous-account` label follows its current account; the JSON label
-`atrous.account.handoff` reports `switching`, `waiting` or `resumed`.
+`atrous.account.handoff` reports `switching`, `waiting` or `resumed`. Once its session is
+known, `atrous.resume` names that exact session, so a reboot brings each agent back on its
+own conversation.
 
 A Claude Code lead started there that spawns an agent team (agent teams enabled) gets
 each teammate as a pane of its tab, the lead left and teammates stacked right; the

@@ -21,20 +21,35 @@ export function chooseAccount(state, usage, tool, current, failed = new Map(), m
   // Prefer the account the person (or the usage card) already selected.
   const preferred = state.active?.[tool];
   order.sort((a, b) => Number(b.id === preferred) - Number(a.id === preferred));
+  // The usage card's choice for new agents: fresh numbers with room first, then older numbers with
+  // room (an idle account's token expires, so it can't be asked again until something runs on
+  // it; a window that reset since counts as empty), then a logged-in account not measured yet.
+  let older = null, unmeasured = null;
   for (const account of order) {
     if (account.id === current) continue;
     const entry = usage?.[`${tool}:${account.id}`];
-    if (entry?.login !== "in" || !entry.rows?.length || !entry.at || now - entry.at > FRESH_MS || entry.stale || entry.error) continue;
+    if (entry?.login !== "in" || entry.error) continue;
+    const previous = failed.get(account.id);
+    if (!entry.rows?.length) { if (!previous) unmeasured ??= account; continue; }
     if (entry.rows.some(row => !Number.isFinite(row.pct) || row.pct < 0)) continue;
     const limit = binding(tool, entry, model, now);
     if (limit.blocked || limit.pct >= (state.auto?.threshold ?? 95)) continue;
-    const previous = failed.get(account.id);
     // An account that rejected this run is eligible again only after its known window reset
     // and a newer successful usage check. Unknown limits never cause account ping-pong.
     if (previous && !(previous.resets && now >= previous.resets && entry.at > previous.resets)) continue;
-    return account;
+    if (entry.at && now - entry.at <= FRESH_MS && !entry.stale) return account;
+    older ??= account;
   }
-  return null;
+  return older ?? unmeasured;
+}
+
+/** Whether a fresh usage check made since `since` shows this account with room again (under the
+ * switching threshold): its window reset, or the error wasn't its quota. A quota error older than
+ * that no longer moves the agent to another account. */
+export function recovered(tool, usage, since, model = "", threshold = 95, now = Date.now()) {
+  if (usage?.login !== "in" || usage.error || usage.stale || !usage.rows?.length || !(usage.at >= since) || now - usage.at > FRESH_MS) return false;
+  const limit = binding(tool, usage, model, now);
+  return !limit.blocked && limit.pct < threshold;
 }
 
 export function quotaMessage(text) {

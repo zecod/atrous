@@ -91,10 +91,21 @@ function readJson(file) {
   try { return JSON.parse(fs.readFileSync(file, "utf8")); } catch { return null; }
 }
 
+// Windows refuses to replace a file someone holds open for a moment (a virus scan right after a
+// write, an editor, another launch syncing the same account): retried for a few seconds, and the
+// temporary file never stays behind.
 function writeAtomic(file, text) {
   const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, text);
-  fs.renameSync(tmp, file);
+  for (let waited = 0; ; waited += 50) {
+    try { fs.renameSync(tmp, file); return; } catch (e) {
+      if (!["EPERM", "EACCES", "EBUSY"].includes(e.code) || waited >= 5000) {
+        try { fs.unlinkSync(tmp); } catch {}
+        throw e;
+      }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50);
+    }
+  }
 }
 
 const isLink = (p) => { try { return fs.lstatSync(p).isSymbolicLink(); } catch { return false; } };
@@ -151,7 +162,7 @@ function copyFiles(tool, dir, onlyNewer) {
       writeAtomic(dst, r.text);
       dropped.push(...r.dropped);
     } else {
-      fs.copyFileSync(src, dst);
+      writeAtomic(dst, fs.readFileSync(src));
     }
     copied.push(name);
   }
