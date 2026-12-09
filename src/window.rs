@@ -2082,18 +2082,24 @@ impl AppWindow {
         // listing is ours, and must ring.
         let mut changed = self.reconcile(window, cx);
         let visible: HashSet<String> = self.visible_addresses().into_iter().collect();
+        let teams = teams(&self.live);
         let mut alerts = Vec::new();
         for (addr, rec) in &self.live {
             let word = rec.get("status").and_then(Value::as_str).map(str::to_owned);
             let app = rec.get("report").and_then(|r| r.get("app")).and_then(Value::as_str).filter(|s| !s.is_empty()).map(str::to_owned);
             let looking = visible.contains(addr) && self.window_active;
-            let prev = self.model.agents.get(addr).and_then(|a| a.word.clone());
             let child = rec.get("parent").and_then(Value::as_str).is_some_and(|p| !p.is_empty());
-            if let Some(alert) = self.model.alert_for(addr, child, prev.as_deref(), word.as_deref(), looking) {
+            let turn = rec.get("turn").and_then(Value::as_u64).unwrap_or(0);
+            let handoff = model::Handoff {
+                own_turn: rec.pointer("/report/state").and_then(Value::as_str) == Some("working") && word.as_deref() == Some("idle"),
+                team_done: teams.get(addr) == Some(&false),
+                teammate: rec.pointer("/labels/atrous.lead").and_then(Value::as_str).is_some_and(|l| !l.is_empty()),
+            };
+            if let Some(alert) = self.model.handoff_alert(addr, child, word.as_deref(), turn, handoff, looking) {
                 alerts.push((addr.clone(), alert, looking));
             }
             changed |= self.model.set_word(addr, word, app, looking);
-            let turn = rec.get("turn").and_then(Value::as_u64).unwrap_or(0);
+            changed |= self.model.set_handoff(addr, handoff);
             let label = rec.pointer("/labels/atrous.seen").and_then(Value::as_str).and_then(|s| s.parse::<u64>().ok());
             changed |= self.model.set_turn(addr, turn, label.max(self.written_seen.get(addr).copied()));
         }
@@ -4669,9 +4675,22 @@ fn busy(rec: &Value) -> bool {
     rec["status"] == "working" || !(program("shell") || program("agent"))
 }
 
-/// A team lead's status word. Claude Code counts teammates in panes of their own as never idle,
-/// so a lead reports `working` while its team lives; its launcher labels it
-/// `atrous.own-turn=idle` while it has such teammates and its own turn is over (docs/labels.md).
+/// The leads of agent teams (each teammate's `atrous.lead`, on the teammate's machine) and
+/// whether any of their teammates is working.
+fn teams(live: &HashMap<String, Value>) -> HashMap<String, bool> {
+    let mut teams: HashMap<String, bool> = HashMap::new();
+    for (addr, rec) in live {
+        let Some(lead) = rec.pointer("/labels/atrous.lead").and_then(Value::as_str).filter(|l| !l.is_empty()) else { continue };
+        let machine = addr.split_once('/').map(|(m, _)| m);
+        *teams.entry(crate::mirror::qualify(lead, machine)).or_default() |= rec.get("status").and_then(Value::as_str) == Some("working");
+    }
+    teams
+}
+
+/// An agent's status word. Claude Code counts work it handed off as its own (teammates in
+/// panes, which it never counts as idle; subagents in the background), so it reports `working`
+/// while they run, even waiting at its prompt; its launcher labels it `atrous.own-turn=idle`
+/// once its own turn is over (docs/labels.md).
 fn lead_word(word: Value, labels: Option<&Value>) -> Value {
     let idle = labels.and_then(|l| l.get("atrous.own-turn")).and_then(Value::as_str) == Some("idle");
     if idle && word == "working" { "idle".into() } else { word }

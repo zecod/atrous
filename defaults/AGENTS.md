@@ -210,10 +210,12 @@ as a pane of the lead's tab: the lead on the left, teammates stacked on the righ
 (`tab.arrange` `left-and-stack`, when the tab holds only them). Teammate terminals carry
 `atrous.lead` (the lead's address), `atrous.teammate` (its name) and `atrous.color` (Claude Code's
 color for it: red, blue, green, yellow, purple, orange, pink, cyan); Fedra's pane header and
-sidebar show them in that color, under their lead. Claude Code counts such teammates as never idle,
-so the lead would report `working` while its team lives: the launcher labels the lead
-`atrous.own-turn=idle` while it has teammates and its own turn is over (its transcript), and Atrous
-shows it idle (docs/labels.md). A `teammateMode` in the person's settings or
+sidebar show them in that color, under their lead. Claude Code counts such teammates (and
+subagents in the background) as its own work, so it would report `working` while they run: the
+launcher labels it `atrous.own-turn=idle` once its own turn is over (its transcript), and Atrous
+shows it idle (docs/labels.md). A lead rings "finished" once its own turn ends with its whole team
+stopped; teammates ring only when blocked, and end when their lead's Claude Code is gone. A
+`teammateMode` in the person's settings or
 `/config`, or a `--teammate-mode` flag, is left alone (in-process teammates stay in the lead's pane).
 
 ## Layouts: `layouts/<name>.json`

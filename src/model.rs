@@ -90,6 +90,20 @@ pub struct Agent {
     pub seq: u64,
     /// When the state last changed, ms since the epoch (0: not since the app started).
     pub since: u64,
+    /// Shown idle only because its own turn is over while work it handed off runs: it reports
+    /// `working`, labeled `atrous.own-turn=idle` (docs/labels.md).
+    pub own_turn: bool,
+    /// It leads an agent team whose teammates (in panes, `atrous.lead`) all stopped working.
+    pub team_done: bool,
+}
+
+/// What an agent's labels and its team say beside its word (`Model::set_handoff`).
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct Handoff {
+    pub own_turn: bool,
+    pub team_done: bool,
+    /// One of a lead's teammates: it reports to its lead, which rings for the team.
+    pub teammate: bool,
 }
 
 #[derive(Default)]
@@ -600,6 +614,33 @@ impl Model {
         Self::alert(prev, new, looking)
     }
 
+    /// `alert_for` for an agent that hands work off (`now`; call before `set_word`, `set_turn`
+    /// and `set_handoff` take in this listing). A teammate's finish is its lead's business; a
+    /// lead whose own turn ended while what it handed off still runs hasn't finished yet. It
+    /// has when its whole team stopped, or when its own report ends the turn (core's counter):
+    /// that rings even though it already showed idle.
+    pub fn handoff_alert(&self, addr: &str, sub_agent: bool, new: Option<&str>, turn: u64, now: Handoff, looking: bool) -> Option<Alert> {
+        let a = self.agents.get(addr);
+        let prev = a.and_then(|a| a.word.as_deref());
+        match self.alert_for(addr, sub_agent, prev, new, looking) {
+            Some(Alert::Done) if now.teammate || (now.own_turn && !now.team_done) => None,
+            Some(alert) => Some(alert),
+            None => {
+                let quiet = |w: Option<&str>| !matches!(w, Some("working" | "blocked" | "error"));
+                let ended = a.is_some_and(|a| a.own_turn && !now.own_turn && turn > a.turn) && quiet(new);
+                (ended && !looking && !now.teammate && !sub_agent && self.pane_of(addr).is_some()).then_some(Alert::Done)
+            }
+        }
+    }
+
+    /// Takes in `Handoff`; true when what the UI shows changed.
+    pub fn set_handoff(&mut self, address: &str, now: Handoff) -> bool {
+        let Some(a) = self.agents.get_mut(address) else { return false };
+        let changed = (a.own_turn, a.team_done) != (now.own_turn, now.team_done);
+        (a.own_turn, a.team_done) = (now.own_turn, now.team_done);
+        changed
+    }
+
     /// Marks what the person is looking at as seen.
     pub fn mark_seen(&mut self, addresses: &[String]) -> bool {
         let mut changed = false;
@@ -628,6 +669,8 @@ impl Model {
         Some(match a.word.as_deref()? {
             "working" => "working",
             "blocked" | "error" => "blocked",
+            // Waiting on what it handed off: done once its whole team stopped and nobody looked.
+            _ if a.own_turn => if a.team_done && !a.seen { "done" } else { "idle" },
             _ if a.seen_turn.map_or(!a.seen, |s| a.turn > s) => "done",
             _ => "idle",
         })
@@ -793,6 +836,43 @@ mod tests {
         let mut m = Model::default();
         m.add_space("p1", "api", "/src/api", Tab::new("c1", "fix login", "x1", "t1"));
         m
+    }
+
+    /// One listing of `t1` as the window takes it in: the alert, then the model.
+    fn listed(m: &mut Model, word: &str, turn: u64, now: Handoff) -> Option<Alert> {
+        let alert = m.handoff_alert("t1", false, Some(word), turn, now, false);
+        m.set_word("t1", Some(word.into()), None, false);
+        m.set_handoff("t1", now);
+        m.set_turn("t1", turn, Some(0));
+        alert
+    }
+
+    #[test]
+    fn a_lead_waiting_on_handed_off_work_is_idle_and_rings_once_it_is_all_done() {
+        let own = Handoff { own_turn: true, ..Default::default() };
+        // Subagents in the background: its own turn ends (no ring, idle), then its report does.
+        let mut m = model_with_one();
+        assert_eq!(listed(&mut m, "working", 0, Handoff::default()), None);
+        assert_eq!(listed(&mut m, "idle", 0, own), None);
+        assert_eq!(m.status("t1"), Some("idle"));
+        assert_eq!(listed(&mut m, "idle", 1, Handoff::default()), Some(Alert::Done), "the delegated work came back and the turn ended");
+        assert_eq!(m.status("t1"), Some("done"));
+        // Teammates in panes: rings when its own turn ends with the whole team stopped.
+        let mut m = model_with_one();
+        listed(&mut m, "working", 0, Handoff::default());
+        assert_eq!(listed(&mut m, "idle", 0, own), None, "teammates still working");
+        assert_eq!(listed(&mut m, "working", 0, Handoff::default()), None, "a teammate's message");
+        assert_eq!(listed(&mut m, "idle", 0, Handoff { team_done: true, ..own }), Some(Alert::Done));
+        assert_eq!(m.status("t1"), Some("done"));
+        m.mark_seen(&["t1".into()]);
+        assert_eq!(m.status("t1"), Some("idle"));
+        // A teammate's own finish is its lead's business; its questions are the person's.
+        let mut m = model_with_one();
+        let mate = Handoff { teammate: true, ..Default::default() };
+        listed(&mut m, "working", 0, mate);
+        assert_eq!(listed(&mut m, "idle", 1, mate), None);
+        listed(&mut m, "working", 1, mate);
+        assert_eq!(listed(&mut m, "blocked", 1, mate), Some(Alert::Blocked));
     }
 
     #[test]

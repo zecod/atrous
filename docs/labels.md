@@ -81,18 +81,24 @@ client's usual order.
 In the desktop app, mods pin with `terminal.pin {terminal, pinned}` and
 read `pinned` from `agents()`; they never write the label themselves.
 
-## `atrous.own-turn=idle`: a team lead between its own turns
+## `atrous.own-turn=idle`: an agent waiting on work it handed off
 
-Claude Code counts a teammate running in a pane of its own (agent teams,
-`accounts/tmux.mjs`) as never idle, so a lead with one reports `working`
-for as long as its team lives, even while it waits at its prompt. The
-accounts launcher that started the lead follows its transcript while it has
-teammates in panes, writes `atrous.own-turn=idle` once its own turn is over,
-and writes it empty when the next turn starts or the team ends.
+Claude Code counts work it handed off as its own: subagents and workflows
+in the background, and teammates in panes of their own (agent teams,
+`accounts/tmux.mjs`), which it never counts as idle. So it reports
+`working` while they run, even while it waits at its prompt. The accounts
+launcher that started it follows its transcript, writes
+`atrous.own-turn=idle` once its own turn has been over for two seconds, and
+writes it empty when the next turn starts. A launcher writes the label once
+when it starts, so one left by a launcher that was killed doesn't stay.
 
 Showing an agent: a `working` report on a terminal with this label shows
-as idle. Other words (`blocked`, `error`) are shown as reported. Its
-teammates report their own status.
+as idle. Other words (`blocked`, `error`) are shown as reported. It is
+**done** (and rings) when its own report ends the turn, or, for a team
+lead, when its own turn ends while none of its teammates (terminals labeled
+`atrous.lead=<it>`) is working. Teammates report their own status; their
+finishing is their lead's business (no ring), their questions are the
+person's (blocked rings).
 
 ## Adding more
 

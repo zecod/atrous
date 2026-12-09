@@ -35,9 +35,10 @@ The terminal's `atrous-account` label follows its current account; the JSON labe
 A Claude Code lead started there that spawns an agent team (agent teams enabled) gets
 each teammate as a pane of its tab, the lead left and teammates stacked right; the
 teammates' terminals carry `atrous.lead`, `atrous.teammate` and `atrous.color`. A
-lead waiting at its prompt shows idle while its teammates work (`atrous.own-turn=idle`;
-`atc` alone still reports it working, as Claude Code does). A
-`teammateMode` the person set keeps Claude Code's own behavior.
+Claude Code waiting at its prompt shows idle while its teammates or background subagents work
+(`atrous.own-turn=idle`; `atc` alone still reports it working, as Claude Code does); a lead
+rings once for its team, teammates only when they need the person. A teammate ends when its
+lead's Claude Code is gone. A `teammateMode` the person set keeps Claude Code's own behavior.
 
 ## Show something when asked
 
