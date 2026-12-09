@@ -872,6 +872,13 @@ mod tests {
     }
 
     #[test]
+    fn there_is_no_default_hosted_service_or_relay() {
+        assert!(super::super::DEFAULT_CLOUD_URL.is_empty() && super::super::DEFAULT_PUBLIC_RELAYS.is_empty());
+        let err = HttpClient::cloud(super::super::DEFAULT_CLOUD_URL).err().expect("no service named").to_string();
+        assert!(err.contains("--cloud"), "{err}");
+    }
+
+    #[test]
     fn error_parsing_handles_cloud_and_relay_wire_shapes() {
         let cases: &[(u16, &[u8], ClientError)] = &[
             (

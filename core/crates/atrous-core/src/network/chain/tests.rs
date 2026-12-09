@@ -164,7 +164,8 @@ fn strict_equivocation_proof_and_revoked_union() {
 
 #[test]
 fn invite_roundtrip_and_invariants() {
-    // Compact v2 default hosted invite: 129 binary bytes -> 187 chars total.
+    // Compact v2 hosted invite: 129 binary bytes plus the service URL, since
+    // Atrous has no default hosted service to leave out.
     let admin = SecretKey::generate();
     let hosted = Invite {
         v: 2,
@@ -180,7 +181,7 @@ fn invite_roundtrip_and_invariants() {
     };
     let encoded = hosted.encode().unwrap();
     assert!(encoded.starts_with(INVITE_PREFIX), "{encoded}");
-    assert!(encoded.len() <= 200, "hosted invite should stay compact for QR scanning: {}", encoded.len());
+    assert!(encoded.len() <= 240, "hosted invite should stay compact for QR scanning: {}", encoded.len());
     let (head, tail) = encoded.split_at(encoded.len() / 2);
     assert_eq!(Invite::decode(&format!("{encoded}\nExpires in 10m")).unwrap(), hosted);
     assert_eq!(
