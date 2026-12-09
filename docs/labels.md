@@ -31,7 +31,11 @@ instead of a bare shell. Atrous writes the agent's own "continue" form,
 wrapped in a shell that stays: Claude Code and OpenCode `--continue`, Codex
 `resume --last`, any other agent started again. A client that knows the
 exact session may relabel it, for example with `claude --resume <sessionId>`
-wrapped the same way. Anything that isn't a non-empty JSON array of
+wrapped the same way. Fedra's account launchers (`accounts/launch.mjs`) do:
+once a Claude Code or Codex they started reports its session, in the
+terminal's own folder, `--continue` becomes `--resume <id>` and
+`resume --last` becomes `resume <id>`, so agents sharing a folder each come
+back on their own conversation. Anything that isn't a non-empty JSON array of
 strings is ignored (a shell comes back).
 
 ## `atrous.seen=<turn>`: the last turn a person looked at

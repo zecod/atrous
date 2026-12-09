@@ -192,12 +192,24 @@ Claude Code requires 2.1.318 or newer. Existing processes started by older launc
 noninteractive commands, remote/background sessions, API-key/provider overrides and
 unsupported CLI options retain their existing behavior. Manual exits never restart.
 
-Handoffs require a fresh successful quota check for the destination account, preserve the
-launch permissions and options, and wait for the original CLI to exit before resuming its
-exact session ID. Without an eligible account the conversation stays open. A failed account
-is not retried in that run until its known limit resets and a newer quota check succeeds.
-The usage card writes credential-free `accounts/usage.json`; launch-private metadata in
-`data/account-runs/` is removed on exit. `atrous-account` labels track the running account;
+A handoff goes where the usage card would switch: a logged-in account with room by its latest
+quota check (fresh checks first, then older ones: an idle account can't be checked until its
+token is renewed; a window that reset since counts as empty), else one not checked yet. It
+preserves the launch permissions and options and resumes the exact session ID only once the
+original CLI is gone: the CLI gets its exit keys, and one that ignores them (a dialog open, text
+in its input) is ended. Without an eligible account the conversation stays open (`waiting`);
+once a quota check after the error shows its own account with room again, it stays there even
+when another account frees up (a reconnect, a reset). A failed account is not retried in that
+run until its known limit resets and a newer quota check succeeds. An account whose copies of
+the main settings can't be refreshed (a file held open) starts with the copies it has.
+The usage card replaces credential-free `accounts/usage.json` on every pass; launch-private
+metadata in `data/account-runs/` is removed on exit. Once the session is known, the launcher
+sets the terminal's `atrous.resume` to that exact session (`--resume <id>`, Codex `resume <id>`)
+when it runs in the terminal's own folder, so after a reboot each agent comes back on its own
+conversation, not the folder's newest. Settings > Accounts shows numbers older than a pass with
+their age, and offers Reconnect (`accounts/login.ps1` / `login.sh <tool> <folder|default>`) for an
+account whose login expired or was refused, the main account included: only that account's
+login changes; agents on other accounts are not touched. `atrous-account` labels track the running account;
 `atrous.account.handoff` is JSON with a `switching`, `waiting` or `resumed` phase. A Claude Code
 the launcher started carries `atrous.peer`: its name in Claude Code's cross-session messaging
 (from `<config>/sessions/<pid>.json`, kept current), so another Claude Code reaches it with
