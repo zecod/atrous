@@ -1393,8 +1393,9 @@ fn module(inst: Instance, copy: u64) -> HostModule {
     });
     let props = inst.props.clone();
     let feedback_frame = inst.name == "frame-feedback";
-    // Fedra's my-settings is Atrous's Settings (herdr-app's settings frame).
-    let settings_frame = inst.name == "my-settings" || inst.name == "frame-settings";
+    // Fedra's my-settings is Atrous's Settings (herdr-app's settings frame). The
+    // unnamed default module is what `atrous check` loads any mod with, my-settings too.
+    let settings_frame = inst.name.is_empty() || inst.name == "my-settings" || inst.name == "frame-settings";
     let feedback_from = inst.props.get("from").and_then(Value::as_str).unwrap_or("person").to_owned();
     let feedback_layout = inst.props.get("layout").and_then(Value::as_str).unwrap_or("other").to_owned();
     let (cmd_tx, commands) = async_channel::unbounded::<String>();
