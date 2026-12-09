@@ -28,9 +28,17 @@ export default class Toast extends View {
         .child(image(p.icon).w(18).h(18))
       : h_flex().size(30).flex_none().items_center().justify_center().rounded(8).bg(color + "26")
         .child(svg(I(glyph)).size(16).text_color(color));
+    // A machine that needs a login: the command to run, with a copy button.
+    const login = /^([a-z0-9][a-z0-9_.-]{0,31}) needs login; run atc machine login \1$/.exec(p.body ?? "");
+    const command = login ? `atc machine login ${login[1]}` : null;
+    // A toast that fits its height shows the whole message; otherwise its first line.
+    const text = (value) => p.fitHeight
+      ? div().child(value)
+      : div().truncate().child(typeof value === "string" ? value.split("\n", 1)[0] : value);
     return h_flex()
       .id("toast")
-      .size_full()
+      .when(p.fitHeight, (el) => el.w_full().min_h(70).flex_none().py(12))
+      .when(!p.fitHeight, (el) => el.size_full())
       .pl(14)
       .pr(10)
       .gap(12)
@@ -48,8 +56,14 @@ export default class Toast extends View {
           .flex_1()
           .min_w(0)
           .gap(2)
-          .child(div().truncate().font_semibold().text_size(13).text_color(t.foreground).child(p.title ?? ""))
-          .when(Boolean(p.body), (el) => el.child(div().truncate().text_size(12).text_color(t.muted).child(p.body ?? ""))),
+          .child(text(login ? `${login[1]} needs a login: run` : p.title ?? "").font_semibold().text_size(13).text_color(t.foreground))
+          .when(!login && Boolean(p.body), (el) => el.child(text(p.body).text_size(12).text_color(t.muted)))
+          .when(Boolean(login), (el) => el.child(h_flex().gap(8).items_center()
+            .child(div().flex_1().min_w(0).truncate().tooltip(command).text_size(12).text_color(t.muted).child(command))
+            .child(div().id("toast-login-copy").flex_none().px(6).py(3).rounded(4).bg(t.raised)
+              .text_size(12).text_color(t.foreground).cursor_pointer().hover(s => s.bg(t.hover))
+              .on_click((_e, cx) => { cx.stop_propagation(); cx.write_to_clipboard(command); this.copied = true; cx.notify(); })
+              .child(this.copied ? "Copied" : "Copy")))),
       )
       .child(
         div()

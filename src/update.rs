@@ -1,11 +1,14 @@
 //! The app's own updates. An installed app (Linux: `~/.local/share/atrous`,
 //! macOS: `Atrous.app`, Windows: `%LOCALAPPDATA%\Programs\atrous`) checks the
 //! `manifest.json` of zecod/atrous's latest GitHub release a little
-//! after it opens and every hour, downloads a newer build for this
-//! machine, checks its sha256 and unpacks it next to itself (`<install>.new`).
-//! The frame then shows "Restart"; the swap happens on restart or the next
-//! quit, or before opening the next window after a crash. Until there are
-//! releases, a check finds nothing (a missing release is not an error).
+//! after it opens and every hour. In Settings › Updates the person picks how:
+//! Automatic downloads a newer build for this machine, checks its sha256 and
+//! unpacks it next to itself (`<install>.new`); the frame then shows
+//! "Restart", and the swap happens on restart or the next quit, or before
+//! opening the next window after a crash. Notify only checks and waits for
+//! the person to download; Off checks only when asked. `ATROUS_NO_UPDATE=1`
+//! (package managers) turns updates off. Until there are releases, a check
+//! finds nothing (a missing release is not an error).
 //!
 //! One release holds the app and its core (atrous-core, `atc`): they share a
 //! version and update together. The core keeps running through the swap
@@ -19,9 +22,10 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, Mutex};
-use std::time::Duration;
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
+use crate::settings::UpdateMode;
 
 const EVERY: Duration = Duration::from_secs(60 * 60);
 /// After a failed check or download (offline, a damaged file).
@@ -72,12 +76,32 @@ fn target() -> String {
     format!("{os}-{}", std::env::consts::ARCH)
 }
 
+/// Where the app's releases are: zecod/atrous's GitHub releases, or another
+/// place laid out like `<url>/app/manifest.json` (`ATROUS_RELEASES_URL`:
+/// tests, mirrors).
+#[derive(Clone, Debug)]
+struct Releases(Option<String>);
 
-/// The version downloaded and waiting for a restart.
-static READY: Mutex<Option<String>> = Mutex::new(None);
+impl Releases {
+    fn configured() -> Self {
+        Self(crate::brand::test_releases())
+    }
 
-pub fn ready() -> Option<String> {
-    READY.lock().unwrap().clone()
+    /// The latest release's manifest.
+    fn manifest(&self) -> String {
+        match &self.0 {
+            Some(url) => format!("{url}/app/manifest.json"),
+            None => crate::brand::app_latest("manifest.json"),
+        }
+    }
+
+    /// A version's notes.
+    fn notes(&self, version: &str) -> String {
+        match &self.0 {
+            Some(url) => format!("{url}/app/{version}/changelog.md"),
+            None => crate::brand::app_release(version, "changelog.md"),
+        }
+    }
 }
 
 /// The core the app runs, from its `server.status`. It ships inside Atrous
@@ -94,13 +118,6 @@ pub struct CoreInfo {
 }
 
 static CORE: Mutex<CoreInfo> = Mutex::new(CoreInfo { version: None, managed: None, ready: None, updating: false, error: None });
-/// When the last check succeeded (unix seconds); a failed check clears it.
-static CHECKED: Mutex<Option<u64>> = Mutex::new(None);
-/// "Check now" wakes the checker early.
-static WAKE: (Mutex<bool>, Condvar) = (Mutex::new(false), Condvar::new());
-/// The checker runs (a release, or pointed at a test server), and is looking right now.
-static RUNNING: AtomicBool = AtomicBool::new(false);
-static CHECKING: AtomicBool = AtomicBool::new(false);
 
 pub fn core() -> CoreInfo {
     CORE.lock().unwrap().clone()
@@ -122,63 +139,310 @@ fn checks_app() -> Option<PathBuf> {
     root().filter(|_| option_env!("ATROUS_RELEASE").is_some() || std::env::var_os("ATROUS_RELEASES_URL").is_some())
 }
 
-/// For the settings screen: the app (with its core), what's waiting, when we last looked.
-pub fn status() -> serde_json::Value {
-    serde_json::json!({
-        "app": { "version": env!("CARGO_PKG_VERSION"), "ready": ready(), "updates": checks_app().is_some() },
-        "notes": crate::update_notes::notes(ready().as_deref()),
-        "core": core(),
-        "checked": *CHECKED.lock().unwrap(),
-        "checks": RUNNING.load(Ordering::Relaxed),
-        "checking": CHECKING.load(Ordering::Relaxed),
+#[derive(Default)]
+struct State {
+    mode: UpdateMode,
+    checks: bool,
+    checking: bool,
+    checked: Option<u64>,
+    check_failed: bool,
+    refresh: bool,
+    manual_check: bool,
+    download: Option<AppRelease>,
+    offer: Option<AppRelease>,
+    ready: Option<String>,
+    applied: bool,
+    downloading: bool,
+    error: Option<String>,
+}
+
+#[derive(Default)]
+struct Updater {
+    state: Mutex<State>,
+    wake: Condvar,
+}
+
+static UPDATER: LazyLock<Updater> = LazyLock::new(Updater::default);
+
+static OFF_BY_ENV: LazyLock<bool> = LazyLock::new(|| {
+    env_disables_updates(std::env::var_os("ATROUS_NO_UPDATE").as_deref())
+});
+
+fn env_disables_updates(value: Option<&std::ffi::OsStr>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.to_string_lossy();
+        !value.is_empty() && value != "0" && !value.eq_ignore_ascii_case("false")
     })
 }
 
-pub fn check_now() {
-    if RUNNING.load(Ordering::Relaxed) {
-        CHECKING.store(true, Ordering::Relaxed);
+pub fn disabled_by_env() -> bool {
+    *OFF_BY_ENV
+}
+
+pub fn automatic_updates() -> bool {
+    allows_apply(UPDATER.state.lock().unwrap().mode, disabled_by_env(), Apply::Automatic)
+}
+
+pub fn background_updates_allowed() -> bool {
+    !disabled_by_env() && UPDATER.state.lock().unwrap().mode != UpdateMode::Off
+}
+
+pub fn set_mode(mode: UpdateMode) {
+    UPDATER.set_mode(mode);
+}
+
+pub fn ready() -> Option<String> {
+    UPDATER.state.lock().unwrap().ready.clone()
+}
+
+pub fn available_for_notification() -> Option<String> {
+    UPDATER.state.lock().unwrap().available_for_notification().map(str::to_owned)
+}
+
+impl State {
+    fn available(&self) -> Option<&str> {
+        self.offer.as_ref().map(|offer| offer.version.as_str())
+            .filter(|version| self.ready.as_deref().is_none_or(|ready| newer(version, ready)))
     }
-    *WAKE.0.lock().unwrap() = true;
-    WAKE.1.notify_all();
+
+    fn available_for_notification(&self) -> Option<&str> {
+        self.available().filter(|_| !(self.mode == UpdateMode::Auto && self.downloading))
+    }
 }
 
-fn sleep(d: Duration) {
-    let woken = WAKE.0.lock().unwrap();
-    let (mut woken, _) = WAKE.1.wait_timeout_while(woken, d, |w| !*w).unwrap();
-    *woken = false;
+enum Action {
+    Check { manual: bool },
+    Download(AppRelease),
 }
 
-/// Starts checking in the background if this is an installed release.
+impl Updater {
+    fn set_mode(&self, mode: UpdateMode) {
+        let mut state = self.state.lock().unwrap();
+        if state.mode != mode {
+            state.mode = mode;
+            state.refresh = mode != UpdateMode::Off;
+            self.wake.notify_one();
+        }
+    }
+
+    fn check_now(&self) -> Result<(), &'static str> {
+        let mut state = self.state.lock().unwrap();
+        if !state.checks {
+            return Err("this build does not check for updates");
+        }
+        if !state.checking {
+            state.manual_check = true;
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    fn download(&self) -> Result<(), &'static str> {
+        let mut state = self.state.lock().unwrap();
+        if !state.checks {
+            return Err("this build does not check for updates");
+        }
+        if state.available().is_none() {
+            return Err("no update is available to download");
+        }
+        if !state.downloading {
+            state.download = state.offer.clone();
+            state.downloading = true;
+            state.error = None;
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    fn next_action(&self, deadline: Instant) -> Action {
+        let mut state = self.state.lock().unwrap();
+        loop {
+            if let Some(release) = state.download.take() {
+                return Action::Download(release);
+            }
+            if state.manual_check || (state.mode != UpdateMode::Off && (state.refresh || Instant::now() >= deadline)) {
+                let manual = std::mem::take(&mut state.manual_check);
+                state.refresh = false;
+                state.checking = true;
+                return Action::Check { manual };
+            }
+            state = if state.mode == UpdateMode::Off {
+                self.wake.wait(state).unwrap()
+            } else {
+                self.wake.wait_timeout(state, deadline.saturating_duration_since(Instant::now())).unwrap().0
+            };
+        }
+    }
+
+    fn check(&self, app: Option<&Path>, releases: &Releases, manual: bool) -> Duration {
+        let allowed = || manual || self.state.lock().unwrap().mode != UpdateMode::Off;
+        let mut succeeded = true;
+        if let Some(root) = app && allowed()
+            && let Err(error) = self.check_app(root, releases)
+        {
+            tracing::warn!("update check: {error}");
+            crate::telemetry::count("app_update_failed");
+            succeeded = false;
+        }
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let mut state = self.state.lock().unwrap();
+        if manual || state.mode != UpdateMode::Off {
+            state.checked = checked_at(succeeded, now);
+            state.check_failed = !succeeded;
+        }
+        state.checking = false;
+        if succeeded { EVERY } else { RETRY }
+    }
+
+    fn check_app(&self, root: &Path, releases: &Releases) -> Result<(), String> {
+        let release = latest_app(releases)?;
+        let verify = {
+            let state = self.state.lock().unwrap();
+            if state.applied {
+                return Ok(());
+            }
+            state.ready.is_some() || release.is_some()
+        };
+        let ready = if verify { verified_stage(root) } else { None };
+        {
+            let mut state = self.state.lock().unwrap();
+            if state.applied {
+                return Ok(());
+            }
+            if verify {
+                state.ready = ready;
+            }
+            if state.offer.as_ref().map(|r| &r.version) != release.as_ref().map(|r| &r.version) {
+                state.error = None;
+            }
+            state.offer = release.clone();
+            if state.mode != UpdateMode::Auto || state.downloading || state.available().is_none() {
+                return Ok(());
+            }
+            state.downloading = true;
+        }
+        self.stage(root, releases, release.unwrap(), false)
+    }
+
+    fn stage(&self, root: &Path, releases: &Releases, release: AppRelease, manual: bool) -> Result<(), String> {
+        let result = self.stage_release(root, releases, &release, manual);
+        let mut state = self.state.lock().unwrap();
+        state.downloading = false;
+        state.error = result.as_ref().err().cloned();
+        result
+    }
+
+    fn stage_release(&self, root: &Path, releases: &Releases, release: &AppRelease, manual: bool) -> Result<(), String> {
+        let allowed = |state: &State| !state.applied && (manual || state.mode == UpdateMode::Auto);
+        if !allowed(&self.state.lock().unwrap()) {
+            return Ok(());
+        }
+        let version = &release.version;
+        // Notes are optional: a missing feed must never hold up the update.
+        if !crate::update_notes::has(version)
+            && let Ok(text) = curl_text(&releases.notes(version))
+            && allowed(&self.state.lock().unwrap())
+        {
+            crate::update_notes::cache(&text, manual);
+        }
+        if !allowed(&self.state.lock().unwrap()) {
+            return Ok(());
+        }
+
+        tracing::info!("downloading Atrous {version}");
+        let work = beside(root, ".download");
+        let _ = std::fs::remove_dir_all(&work);
+        std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+        let result = unpack(&release.url, &release.sha, &work).and_then(|unpacked| {
+            if version_of(&unpacked).as_ref() != Some(version) {
+                return Err(format!("the download doesn't run as {version}"));
+            }
+            let mut state = self.state.lock().unwrap();
+            if !allowed(&state) {
+                return Ok(());
+            }
+            let staged = beside(root, ".new");
+            let receipt = beside(root, ".new.json");
+            let _ = std::fs::remove_file(&receipt);
+            let _ = std::fs::remove_dir_all(&staged);
+            state.ready = None;
+            std::fs::rename(&unpacked, &staged).map_err(|e| format!("{}: {e}", staged.display()))?;
+            // Outside the bundle: writing a receipt must not change its signature.
+            std::fs::write(receipt, serde_json::json!({ "version": version }).to_string()).map_err(|e| e.to_string())?;
+            state.ready = Some(version.clone());
+            Ok(())
+        });
+        let _ = std::fs::remove_dir_all(&work);
+        result
+    }
+}
+
+/// For the settings screen: the app (with its core), what's waiting, when we last looked.
+pub fn status() -> serde_json::Value {
+    let (app, mode, ready, checked, failed, checks, checking) = {
+        let state = UPDATER.state.lock().unwrap();
+        let app = serde_json::json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "ready": state.ready,
+            "available": state.available(),
+            "downloading": state.downloading,
+            "error": state.error,
+            "updates": checks_app().is_some() && !disabled_by_env(),
+        });
+        (app, state.mode, state.ready.clone(), state.checked, state.check_failed, state.checks, state.checking || state.manual_check)
+    };
+    serde_json::json!({
+        "app": app,
+        "notes": crate::update_notes::notes(ready.as_deref()),
+        "core": core(),
+        "mode": mode,
+        "off_because": disabled_by_env().then_some("ATROUS_NO_UPDATE"),
+        "checked": checked,
+        "check_failed": failed,
+        "checks": checks,
+        "checking": checking,
+    })
+}
+
+pub fn check_now() -> Result<(), &'static str> {
+    UPDATER.check_now()
+}
+
+pub fn download() -> Result<(), &'static str> {
+    UPDATER.download()
+}
+
+/// Release builds start the worker even in Off, where it waits for a manual check or a mode change.
 pub fn start() {
+    if disabled_by_env() {
+        return;
+    }
     let Some(root) = checks_app() else {
         tracing::info!("a build from source: no updates");
         return;
     };
-    RUNNING.store(true, Ordering::Relaxed);
-    CHECKING.store(true, Ordering::Relaxed);
+    {
+        let mut state = UPDATER.state.lock().unwrap();
+        state.checks = true;
+        state.refresh = false;
+        state.ready = verified_stage(&root);
+    }
     std::thread::spawn(move || {
-        sleep(Duration::from_secs(10));
+        let releases = Releases::configured();
+        let mut deadline = Instant::now() + Duration::from_secs(10);
         loop {
-            CHECKING.store(true, Ordering::Relaxed);
-            let mut wait = EVERY;
-            let mut succeeded = true;
-            match check(&root) {
-                Ok(found) => {
-                    if found.is_some() {
-                        *READY.lock().unwrap() = found;
+            match UPDATER.next_action(deadline) {
+                Action::Check { manual } => {
+                    let wait = UPDATER.check(Some(&root), &releases, manual);
+                    deadline = Instant::now() + wait;
+                }
+                Action::Download(release) => {
+                    if let Err(error) = UPDATER.stage(&root, &releases, release, true) {
+                        tracing::warn!("update download: {error}");
+                        crate::telemetry::count("app_update_failed");
                     }
                 }
-                Err(e) => {
-                    tracing::warn!("update check: {e}");
-                    crate::telemetry::count("app_update_failed");
-                    wait = RETRY;
-                    succeeded = false;
-                }
             }
-            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            *CHECKED.lock().unwrap() = checked_at(succeeded, now);
-            CHECKING.store(false, Ordering::Relaxed);
-            sleep(wait);
         }
     });
 }
@@ -208,51 +472,27 @@ pub fn handover() {
     }
 }
 
-/// Downloads the latest release if it's newer. Ok(Some): a version is ready.
-fn check(root: &Path) -> Result<Option<String>, String> {
-    check_from(root, &crate::brand::app_latest("manifest.json"), |version| crate::brand::app_release(version, "changelog.md"))
+#[derive(Clone, Debug)]
+struct AppRelease {
+    version: String,
+    url: String,
+    sha: String,
 }
 
-/// `latest`: the manifest's URL; `notes`: a version's changelog URL.
-fn check_from(root: &Path, latest: &str, notes: impl Fn(&str) -> String) -> Result<Option<String>, String> {
+fn latest_app(releases: &Releases) -> Result<Option<AppRelease>, String> {
     let path = "manifest.json";
     // No release yet (zecod/atrous has published none): nothing to find.
-    let Some(text) = curl_found(latest)? else { return Ok(None) };
+    let Some(text) = curl_found(&releases.manifest())? else { return Ok(None) };
     let manifest: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("{path}: {e}"))?;
     let version = manifest["version"].as_str().ok_or(format!("{path}: no version"))?;
     if !newer(version, env!("CARGO_PKG_VERSION")) {
         return Ok(None);
     }
-    // Notes are optional: a missing feed must never hold up the update.
-    if !crate::update_notes::has(version)
-        && let Ok(text) = curl_text(&notes(version))
-    {
-        crate::update_notes::cache(&text);
-    }
-    let staged = beside(root, ".new");
-    if staged_version(root).as_deref() == Some(version) {
-        return Ok(Some(version.to_owned()));
-    }
     let entry = &manifest["targets"][target()];
     let (Some(url), Some(sha)) = (entry["url"].as_str(), entry["sha256"].as_str()) else {
         return Ok(None);
     };
-    tracing::info!("downloading Atrous {version}");
-    let work = beside(root, ".download");
-    let _ = std::fs::remove_dir_all(&work);
-    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    let result = unpack(url, sha, &work).and_then(|unpacked| {
-        if version_of(&unpacked).as_deref() != Some(version) {
-            return Err(format!("the download doesn't run as {version}"));
-        }
-        let _ = std::fs::remove_file(beside(root, ".new.json"));
-        let _ = std::fs::remove_dir_all(&staged);
-        std::fs::rename(&unpacked, &staged).map_err(|e| format!("{}: {e}", staged.display()))?;
-        // Outside the bundle: writing a receipt must not change its signature.
-        std::fs::write(beside(root, ".new.json"), serde_json::json!({ "version": version }).to_string()).map_err(|e| e.to_string())
-    });
-    let _ = std::fs::remove_dir_all(&work);
-    result.map(|()| Some(version.to_owned()))
+    Ok(Some(AppRelease { version: version.into(), url: url.into(), sha: sha.into() }))
 }
 
 /// Downloads, checks and unpacks a release into `work`; returns the app inside.
@@ -392,11 +632,31 @@ fn staged_version(root: &Path) -> Option<String> {
     Some(version)
 }
 
+fn verified_stage(root: &Path) -> Option<String> {
+    staged_version(root).filter(|version| newer(version, env!("CARGO_PKG_VERSION")))
+}
+
 fn startup_target<'a>(running: &str, staged: Option<&'a str>, relaunched: Option<&str>) -> Option<&'a str> {
     if relaunched.is_some() {
         return None;
     }
     staged.filter(|version| newer(version, running))
+}
+
+/// Windows can't rename a folder that is a process's working directory, and a
+/// launcher or shortcut may start the app in its own folder. Leave it before
+/// the core and terminals inherit it, or no update could ever be put in place.
+pub fn leave_install_folder() {
+    if !cfg!(windows) {
+        return;
+    }
+    let (Some(root), Ok(cwd)) = (root(), std::env::current_dir()) else { return };
+    if cwd.canonicalize().is_ok_and(|cwd| cwd.starts_with(&root))
+        && let Some(home) = std::env::home_dir()
+        && let Err(e) = std::env::set_current_dir(&home)
+    {
+        tracing::warn!("update: cannot leave the install folder for {}: {e}", home.display());
+    }
 }
 
 /// Recover a staged hotfix even when the previous window never quit cleanly.
@@ -412,58 +672,116 @@ pub fn apply_on_startup() -> bool {
         }
         return false;
     }
+    if !automatic_updates() {
+        return false;
+    }
     let Some(root) = checks_app() else { return false };
     let staged = staged_version(&root);
     let Some(version) = startup_target(env!("CARGO_PKG_VERSION"), staged.as_deref(), expected.as_deref()) else { return false };
-    if !swap(&root) {
+    if swap(&root).is_err() {
         return false;
     }
+    mark_updated();
     relaunch_expected(Some(version))
 }
 
 /// Puts the downloaded version in place of this one. The running app keeps
-/// its files open, so it can go on until it quits. True if it swapped.
+/// its files open, so it can go on until it quits. Ok(false) means nothing is ready.
 /// Windows lets a running program's folder be renamed, not deleted: the old
 /// one goes on the next start (`after_update`).
-pub fn apply() -> bool {
-    let Some(root) = root() else { return false };
-    let staged = staged_version(&root);
-    if ready().as_deref() != staged.as_deref() || !staged.as_deref().is_some_and(|version| newer(version, env!("CARGO_PKG_VERSION"))) {
-        return false;
-    }
-    swap(&root)
+#[derive(Clone, Copy)]
+pub enum Apply {
+    Automatic,
+    Explicit,
 }
 
-fn swap(root: &Path) -> bool {
+fn allows_apply(mode: UpdateMode, env_disabled: bool, apply: Apply) -> bool {
+    !env_disabled && (mode == UpdateMode::Auto || matches!(apply, Apply::Explicit))
+}
+
+pub fn apply(apply: Apply) -> std::io::Result<bool> {
+    let Some(root) = checks_app() else { return Ok(false) };
+    let mut state = UPDATER.state.lock().unwrap();
+    let swapped = apply_ready(&root, &mut state, disabled_by_env(), apply)?;
+    if swapped {
+        mark_updated();
+    }
+    Ok(swapped)
+}
+
+fn apply_ready(root: &Path, state: &mut State, env_disabled: bool, apply: Apply) -> std::io::Result<bool> {
+    if !allows_apply(state.mode, env_disabled, apply) || state.ready.is_none() {
+        return Ok(false);
+    }
+    let staged = verified_stage(root);
+    if state.ready != staged {
+        state.ready = staged;
+        return Ok(false);
+    }
+    swap(root)?;
+    state.ready = None;
+    state.applied = true;
+    Ok(true)
+}
+
+fn swap(root: &Path) -> std::io::Result<()> {
     let staged = beside(root, ".new");
     let old = beside(root, ".old");
     retire(&old);
     if let Err(e) = std::fs::rename(root, &old) {
         tracing::warn!("update: cannot move {} aside: {e}", root.display());
-        return false;
+        return Err(e);
     }
     if let Err(e) = std::fs::rename(&staged, root) {
         tracing::warn!("update: cannot put the new version in place: {e}");
         if let Err(rollback) = std::fs::rename(&old, root) {
             tracing::error!("update: cannot restore the previous version: {rollback}");
         }
-        return false;
+        return Err(e);
     }
     let _ = std::fs::remove_file(beside(root, ".new.json"));
-    *READY.lock().unwrap() = None;
-    let _ = std::fs::write(marker(), "");
-    true
+    Ok(())
+}
+
+#[cfg(windows)]
+fn register_windows_install(root: &Path) {
+    let Some(local) = std::env::var_os("LOCALAPPDATA") else { return };
+    let install = PathBuf::from(local).join("Programs").join("atrous");
+    if !install.canonicalize().is_ok_and(|path| path == root) {
+        return;
+    }
+    let script = install.join("uninstall.ps1");
+    if !script.is_file() {
+        return;
+    }
+    let Some(system_root) = std::env::var_os("SystemRoot") else { return };
+    let powershell = PathBuf::from(system_root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+    let result = run(crate::spawn::command(powershell)
+        .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
+        .arg(script)
+        .args(["-RegisterVersion", env!("CARGO_PKG_VERSION")]));
+    if let Err(error) = result {
+        tracing::warn!("update: cannot refresh Installed Apps: {error}");
+    }
 }
 
 /// Opens the app again once this process has exited (after `apply`).
-pub fn relaunch() {
-    relaunch_expected(None);
+pub fn relaunch() -> bool {
+    relaunch_expected(None)
+}
+
+fn relaunch_exe(root: Option<PathBuf>, expected: Option<&str>) -> Option<PathBuf> {
+    match (root, expected) {
+        (Some(root), _) => Some(exe_in(&root)),
+        (None, None) => std::env::current_exe().ok(),
+        (None, Some(_)) => None,
+    }
 }
 
 #[cfg(windows)]
 fn relaunch_expected(expected: Option<&str>) -> bool {
-    let Some(root) = root() else { return false };
-    let exe = exe_in(&root).to_string_lossy().replace('\'', "''");
+    let Some(exe) = relaunch_exe(root(), expected) else { return false };
+    let exe = exe.to_string_lossy().replace('\'', "''");
     let script = format!("Wait-Process -Id {} -ErrorAction SilentlyContinue; Start-Process '{exe}'", std::process::id());
     let mut command = crate::spawn::command("powershell");
     if let Some(expected) = expected {
@@ -487,13 +805,11 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
 /// Opens the app again once this process has exited (after `apply`).
 #[cfg(unix)]
 fn relaunch_expected(expected: Option<&str>) -> bool {
-    let Some(root) = root() else { return false };
-    // LaunchServices need not preserve the startup guard or an isolated home.
-    let open = if cfg!(target_os = "macos") {
-        if expected.is_some() { "exec \"$1/Contents/MacOS/Atrous\"" } else { "open \"$1\"" }
-    } else {
-        "exec \"$1/atrous\""
-    };
+    let root = root();
+    let bundle = cfg!(target_os = "macos") && expected.is_none() && root.is_some();
+    let target = if bundle { root } else { relaunch_exe(root, expected) };
+    let Some(target) = target else { return false };
+    let open = if bundle { r#"open "$@""# } else { r#"exec "$1""# };
     let script = format!("while kill -0 \"$0\" 2>/dev/null; do sleep 0.1; done; {open}");
     let spawned = {
         use std::os::unix::process::CommandExt;
@@ -504,8 +820,13 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
         command
             .arg("-c")
             .arg(script)
-            .arg(std::process::id().to_string())
-            .arg(&root)
+            .arg(std::process::id().to_string());
+        if bundle && let Some(value) = std::env::var_os("ATROUS_NO_UPDATE") {
+            let mut assignment = std::ffi::OsString::from("ATROUS_NO_UPDATE=");
+            assignment.push(value);
+            command.arg("--env").arg(assignment);
+        }
+        command.arg(target)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -524,6 +845,10 @@ fn relaunch_expected(expected: Option<&str>) -> bool {
 /// Left by `apply`: the next start clears the previous version away.
 fn marker() -> PathBuf {
     crate::mods::app_dir().join(".updated")
+}
+
+fn mark_updated() {
+    let _ = std::fs::write(marker(), "");
 }
 
 /// Removes a previous version. Programs it started can still run from it
@@ -577,13 +902,19 @@ fn previous(root: &Path) -> Vec<PathBuf> {
 }
 
 /// The first start after an app update clears the previous versions away
-/// (the core was already restarted into the new one by `handover`). What a
-/// still-running program holds stays until a later update.
+/// (the core was already restarted into the new one by `handover`) and, on
+/// Windows, refreshes the Installed Apps entry. What a still-running program
+/// holds stays until a later update.
 pub fn after_update() {
     if std::fs::remove_file(marker()).is_err() {
         return;
     }
     let Some(root) = root() else { return };
+    #[cfg(windows)]
+    {
+        let root = root.clone();
+        std::thread::spawn(move || register_windows_install(&root));
+    }
     // A core that didn't move to the new version still runs from the old
     // folder and starts terminals with its files: keep it whole.
     if core().error.is_some() {
@@ -599,6 +930,193 @@ pub fn after_update() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn write_version_script(exe: &Path, version: &str) {
+        // Write in a child so parallel tests can't fork while the parent holds the executable open for writing.
+        run(Command::new("sh")
+            .args(["-c", "printf '#!/bin/sh\\necho atrous %s\\n' \"$2\" > \"$1\" && chmod +x \"$1\"", "sh"])
+            .arg(exe)
+            .arg(version)).unwrap();
+    }
+
+    #[test]
+    fn no_update_env_matches_package_manager_values() {
+        use std::ffi::OsStr;
+
+        assert!(!env_disables_updates(None));
+        for value in ["", "0", "false", "False", "FALSE"] {
+            assert!(!env_disables_updates(Some(OsStr::new(value))), "{value:?}");
+        }
+        for value in ["1", "true", "yes", "homebrew", "no"] {
+            assert!(env_disables_updates(Some(OsStr::new(value))), "{value:?}");
+        }
+    }
+
+    #[test]
+    fn commands_report_unavailable_checks_and_downloads() {
+        let updater = Updater::default();
+        assert_eq!(updater.check_now(), Err("this build does not check for updates"));
+        assert_eq!(updater.download(), Err("this build does not check for updates"));
+        updater.state.lock().unwrap().checks = true;
+        assert_eq!(updater.download(), Err("no update is available to download"));
+    }
+
+    #[test]
+    fn automatic_download_keeps_the_version_without_notifying() {
+        let mut state = State {
+            offer: Some(AppRelease { version: "99.0.0".into(), url: String::new(), sha: String::new() }),
+            downloading: true,
+            ..State::default()
+        };
+        assert_eq!(state.available(), Some("99.0.0"));
+        assert_eq!(state.available_for_notification(), None);
+        state.downloading = false;
+        state.error = Some("offline".into());
+        assert_eq!(state.available_for_notification(), Some("99.0.0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_auto_swaps_on_quit_and_explicit_restart_honors_the_env_override() {
+        let work = std::env::temp_dir().join(format!("atrous-update-policy-{}", std::process::id()));
+        let root = work.join(PACKED);
+        let staged = beside(&root, ".new");
+        let exe = exe_in(&staged);
+        let version = "99.0.0";
+        for mode in [UpdateMode::Auto, UpdateMode::Notify, UpdateMode::Off] {
+            for (apply, env_disabled, swapped) in [
+                (Apply::Automatic, false, mode == UpdateMode::Auto),
+                (Apply::Automatic, true, false),
+                (Apply::Explicit, false, true),
+                (Apply::Explicit, true, false),
+            ] {
+                std::fs::create_dir_all(&root).unwrap();
+                std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+                write_version_script(&exe, version);
+                std::fs::write(beside(&root, ".new.json"), serde_json::json!({ "version": version }).to_string()).unwrap();
+                let mut state = State { mode, ready: Some(version.into()), ..State::default() };
+                assert_eq!(apply_ready(&root, &mut state, env_disabled, apply).unwrap(), swapped);
+                assert_eq!(exe_in(&root).is_file(), swapped);
+                assert_eq!(staged.is_dir(), !swapped);
+                std::fs::remove_dir_all(&work).unwrap();
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn off_and_notify_check_metadata_until_the_user_downloads() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::{Arc, mpsc};
+
+        let work = std::env::temp_dir().join(format!("atrous-update-http-{}", std::process::id()));
+        let root = work.join("install");
+        let payload = work.join(PACKED);
+        std::fs::create_dir_all(&payload).unwrap();
+        let exe = exe_in(&payload);
+        write_version_script(&exe, "99.0.0");
+        let archive = work.join("release.tar.gz");
+        run(Command::new("tar").arg("-czf").arg(&archive).arg("-C").arg(&work).arg(PACKED)).unwrap();
+        let archive = std::fs::read(archive).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let url = format!("http://{address}");
+        let releases = Releases(Some(url.clone()));
+        let manifest = serde_json::json!({
+            "version": "99.0.0",
+            "targets": { (target()): { "url": format!("{url}/app.tar.gz"), "sha256": sha256(&archive) } },
+        }).to_string();
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let server = std::thread::spawn(move || {
+            let mut fail_download = true;
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                let mut reader = BufReader::new(&mut stream);
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap() == 0 {
+                    break;
+                }
+                let path = line.split_whitespace().nth(1).unwrap().to_owned();
+                loop {
+                    line.clear();
+                    if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                seen.lock().unwrap().push(path.clone());
+                let (status, body): (&str, &[u8]) = match path.as_str() {
+                    "/app/manifest.json" => ("200 OK", manifest.as_bytes()),
+                    "/app.tar.gz" if std::mem::take(&mut fail_download) => ("503 Unavailable", &[]),
+                    "/app.tar.gz" => ("200 OK", &archive),
+                    _ => ("404 Not Found", &[]),
+                };
+                write!(stream, "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
+                stream.write_all(body).unwrap();
+            }
+        });
+
+        let updater = Arc::new(Updater::default());
+        updater.state.lock().unwrap().checks = true;
+        updater.set_mode(UpdateMode::Off);
+        let worker = updater.clone();
+        let (sent, received) = mpsc::channel();
+        let check = std::thread::spawn(move || sent.send(worker.next_action(Instant::now())).unwrap());
+        assert!(matches!(received.recv_timeout(Duration::from_millis(100)), Err(mpsc::RecvTimeoutError::Timeout)));
+        assert!(requests.lock().unwrap().is_empty());
+        updater.check_now().unwrap();
+        let action = received.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(action, Action::Check { manual: true }));
+        check.join().unwrap();
+        let request_paths = || std::mem::take(&mut *requests.lock().unwrap());
+        assert_eq!(updater.check(Some(&root), &releases, true), EVERY);
+        assert_eq!(request_paths(), ["/app/manifest.json"]);
+        assert_eq!(updater.state.lock().unwrap().available(), Some("99.0.0"));
+
+        updater.set_mode(UpdateMode::Notify);
+        assert!(matches!(updater.next_action(Instant::now() + EVERY), Action::Check { manual: false }));
+        assert_eq!(updater.check(Some(&root), &releases, false), EVERY);
+        assert_eq!(request_paths(), ["/app/manifest.json"]);
+        assert!(!beside(&root, ".new").exists());
+
+        for succeeds in [false, true] {
+            updater.download().unwrap();
+            assert!(updater.state.lock().unwrap().downloading);
+            let Action::Download(release) = updater.next_action(Instant::now() + EVERY) else { panic!("expected download") };
+            assert_eq!(updater.stage(&root, &releases, release, true).is_ok(), succeeds);
+            assert_eq!(request_paths(), ["/app/99.0.0/changelog.md", "/app.tar.gz"]);
+            let state = updater.state.lock().unwrap();
+            assert_eq!(state.error.is_none(), succeeds);
+            assert!(!state.downloading);
+            assert_eq!(state.ready.as_deref(), succeeds.then_some("99.0.0"));
+            assert_eq!(state.available(), (!succeeds).then_some("99.0.0"));
+        }
+
+        let auto_root = work.join("auto-install");
+        let auto = Updater::default();
+        assert!(matches!(auto.next_action(Instant::now()), Action::Check { manual: false }));
+        assert_eq!(auto.check(Some(&auto_root), &releases, false), EVERY);
+        assert_eq!(request_paths(), ["/app/manifest.json", "/app/99.0.0/changelog.md", "/app.tar.gz"]);
+        for root in [root, auto_root] {
+            assert_eq!(staged_version(&root).as_deref(), Some("99.0.0"));
+        }
+
+        drop(TcpStream::connect(address).unwrap());
+        server.join().unwrap();
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn plain_restart_reopens_source_build_but_update_requires_installation() {
+        assert_eq!(relaunch_exe(None, None), std::env::current_exe().ok());
+        assert_eq!(relaunch_exe(None, Some("1.0")), None);
+        let root = PathBuf::from("install");
+        assert_eq!(relaunch_exe(Some(root.clone()), None), Some(exe_in(&root)));
+    }
 
     #[test]
     fn failed_check_clears_success_and_recovery_records_a_new_time() {
@@ -626,17 +1144,15 @@ mod tests {
                 }
             }
         });
-        let home = std::env::temp_dir().join(format!("atrous-offline-check-{}", std::process::id()));
         let mut checked = checked_at(true, 100);
         assert_eq!(checked, Some(100));
-        let latest = format!("{url}/app/manifest.json");
-        let notes = |v: &str| format!("{url}/app/{v}/changelog.md");
-        let failed = check_from(&home, &latest, notes);
+        let releases = Releases(Some(url));
+        let failed = latest_app(&releases);
         assert!(failed.is_err(), "a dropped connection must fail: {failed:?}");
         checked = checked_at(failed.is_ok(), 200);
         assert_eq!(checked, None);
-        let recovered = check_from(&home, &latest, notes);
-        assert_eq!(recovered, Ok(None));
+        let recovered = latest_app(&releases);
+        assert!(matches!(recovered, Ok(None)));
         checked = checked_at(recovered.is_ok(), 300);
         assert_eq!(checked, Some(300));
         server.join().unwrap();
@@ -656,15 +1172,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn stages_need_a_receipt_and_a_matching_executable() {
-        use std::os::unix::fs::PermissionsExt;
         let work = std::env::temp_dir().join(format!("atrous-update-{}", std::process::id()));
         let root = work.join(PACKED);
         let staged = beside(&root, ".new");
         let receipt = beside(&root, ".new.json");
         let exe = exe_in(&staged);
         std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
-        std::fs::write(&exe, "#!/bin/sh\necho atrous 0.1.8\n").unwrap();
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        write_version_script(&exe, "0.1.8");
         assert_eq!(staged_version(&root), None);
         assert!(staged.is_dir()); // Legacy stages are left for the checker.
         std::fs::write(&receipt, r#"{"version":"0.1.8"}"#).unwrap();
@@ -678,6 +1192,63 @@ mod tests {
         std::fs::write(&receipt, r#"{"version":"0.1.8"}"#).unwrap();
         assert_eq!(staged_version(&root), None);
         assert!(!staged.exists());
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    // A folder whose entries can't change blocks the swap. Root may change
+    // them anyway, and Windows has no such folder, so this runs elsewhere.
+    #[cfg(unix)]
+    #[test]
+    fn failed_swap_keeps_the_download_and_reports_the_os_error() {
+        use std::os::unix::fs::PermissionsExt;
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let work = std::env::temp_dir().join(format!("atrous-update-blocked-{}", std::process::id()));
+        let root = work.join(PACKED);
+        let staged = beside(&root, ".new");
+        let receipt = beside(&root, ".new.json");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&staged).unwrap();
+        std::fs::write(&receipt, r#"{"version":"9.9.9"}"#).unwrap();
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let error = swap(&root).unwrap_err();
+        std::fs::set_permissions(&work, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(error.raw_os_error().is_some(), "{error}");
+        assert!(root.is_dir());
+        assert!(staged.is_dir());
+        assert!(receipt.is_file());
+        assert!(!beside(&root, ".old").exists());
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn a_blocked_previous_version_moves_aside() {
+        let work = std::env::temp_dir().join(format!("atrous-update-aside-{}", std::process::id()));
+        let root = work.join(PACKED);
+        let old = beside(&root, ".old");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(beside(&root, ".new")).unwrap();
+        // A file where the previous version goes can't be removed as a folder.
+        std::fs::write(&old, "blocker").unwrap();
+        swap(&root).unwrap();
+        assert!(root.is_dir());
+        assert!(old.is_dir());
+        assert_eq!(previous(&root).len(), 1, "only the folder counts as a previous version");
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn failed_install_restores_the_previous_version() {
+        let work = std::env::temp_dir().join(format!("atrous-update-rollback-{}", std::process::id()));
+        let root = work.join(PACKED);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("previous"), "keep me").unwrap();
+        // The missing stage fails only after the installed folder was moved.
+        let error = swap(&root).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert_eq!(std::fs::read_to_string(root.join("previous")).unwrap(), "keep me");
+        assert!(!beside(&root, ".old").exists());
         std::fs::remove_dir_all(work).unwrap();
     }
 
@@ -814,9 +1385,7 @@ mod missing_release_tests {
             }
             write!(stream, "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\nConnection: close\r\n\r\nNot Found").unwrap();
         });
-        let home = std::env::temp_dir().join(format!("atrous-no-release-{}", std::process::id()));
-        let latest = format!("{url}/app/manifest.json");
-        assert_eq!(check_from(&home, &latest, |v| format!("{url}/app/{v}/changelog.md")), Ok(None));
+        assert!(matches!(latest_app(&Releases(Some(url))), Ok(None)));
         server.join().unwrap();
     }
 }

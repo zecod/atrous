@@ -2,7 +2,8 @@
 
 The Atrous desktop app (`atrous`): a native GPUI client of atrous-core
 (`atc`), which ships inside it. Atrous is a rebranded fork of herdr-app
-0.1.13 (Apache-2.0, see NOTICE); its core is a fork of herdr-core.
+0.1.13, merged with its later releases (Apache-2.0, see NOTICE); its core
+is a fork of herdr-core.
 
 One repo, one build, one version: the app at the root, the core in `core/`
 (its own Cargo workspace and AGENTS.md, brought in with `git subtree`, see
@@ -49,6 +50,14 @@ reads is `~/.config/herdr-app`, once, in `src/migrate.rs`.
 
 Preserve compatibility with released versions and installed user data.
 Keep the `herdr` module alias and `hc()` working for mods written for herdr-app.
+
+The mod API (`gpui-kit.d.ts` and `defaults/atrous.d.ts`) is locked in `api/` and
+`api/released/`. After adding to it, run `just api-update` so the new
+declarations show up in the PR diff; a breaking change fails the TypeScript
+compatibility check and needs the maintainer's OK (`just api-bless`) before
+landing. Before tagging a release, run `just api-bless` so shipped additions
+advance the `api/released/` compatibility floor (`just pre-release` fails if
+`api/released/` is behind `api/`).
 
 ## Before you grow the app's core
 
@@ -122,7 +131,8 @@ down` when done.
 ## Contributing
 
 Work on a branch and open a pull request. CI must pass. Commit messages:
-lowercase conventional commits, single line.
+lowercase conventional commits, single line. Before tagging a release, run
+`just api-bless` and `just pre-release`.
 
 CHANGELOG.md: every Atrous release gets a `## [x.y.z] - YYYY-MM-DD` section
 (`### New` / `### Fixed`) at the top, written at release time from the
@@ -140,6 +150,11 @@ no other notes media.
 A release is a `v*` tag matching Cargo.toml; `.github/workflows/release.yml`
 builds every platform and publishes the GitHub release with `manifest.json`,
 the tarballs, `changelog.md` and the installers.
+
+Put `<!-- only windows -->` on the line immediately after an item to show
+that item and its media only on Windows. Put media below the marker. The
+marker accepts the same platform list as `spotlight`. This applies both to
+What’s New and to the notes under Settings → Updates.
 
 Never stop, signal, or restart someone else's app or core. Use an isolated
 app home and core session for testing (`ATROUS_HOME`, `ATC_SESSION`), and

@@ -1,4 +1,86 @@
 #[test]
+fn a_pane_hidden_before_first_paint_still_attaches() {
+    in_own_process("unpainted_hidden_pane");
+}
+
+#[gpui::test]
+fn unpainted_hidden_pane(cx: &mut gpui::TestAppContext) {
+    if !running_alone("unpainted_hidden_pane") { return; }
+    let plain = serde_json::json!({"id": "context", "type": "block", "content": {"tab": "active"}});
+    let (view, cx) = open_window(cx, "size-probe", "export default () => null;", plain);
+    view.update_in(cx, |this, window, cx| {
+        this.folders.retain(|id, _| id == "size-probe");
+        this.model = crate::model::Model::default();
+        let mut tab = super::Tab::new("tab", "", "a", "probe-a");
+        tab.root.split("a", super::Axis::Row, crate::model::pane("b", "probe-b"), "split".into());
+        this.model.add_space("space", "test", "/", tab);
+        this.sync(window, cx);
+        assert!(!this.terms["b"].view.read(cx).lost);
+        this.model.tab_mut("tab").unwrap().zoomed = Some("a".into());
+        this.sync(window, cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    assert!(view.update(cx, |this, cx| this.terms["b"].view.read(cx).lost),
+        "the hidden pane must attempt to attach without ever being painted");
+}
+
+#[test]
+fn a_covered_pane_attaches_without_painting() {
+    in_own_process("covered_pane_deadline");
+}
+
+#[gpui::test]
+fn covered_pane_deadline(cx: &mut gpui::TestAppContext) {
+    if !running_alone("covered_pane_deadline") { return; }
+    let plain = serde_json::json!({"id": "context", "type": "block", "content": {"tab": "active"}});
+    let (view, cx) = open_window(cx, "size-probe", "export default () => null;", plain);
+    view.update_in(cx, |this, window, cx| {
+        this.folders.retain(|id, _| id == "size-probe");
+        this.model = crate::model::Model::default();
+        this.model.add_space("space", "test", "/", super::Tab::new("tab", "", "a", "probe-a"));
+        this.sync(window, cx);
+        this.live.insert("replacement".into(), serde_json::json!({"state": "live"}));
+        this.swapped.insert("a".into(), "replacement".into());
+        this.sync(window, cx);
+    });
+    cx.run_until_parked();
+    cx.executor().advance_clock(std::time::Duration::from_millis(100));
+    cx.run_until_parked();
+    assert!(view.update(cx, |this, cx| this.terms["a"].view.read(cx).lost),
+        "a covered original pane must still attempt to attach");
+}
+
+#[test]
+fn an_agent_only_layout_fits_its_pane_before_attaching() {
+    in_own_process("agent_only_first_fit");
+}
+
+#[gpui::test]
+fn agent_only_first_fit(cx: &mut gpui::TestAppContext) {
+    if !running_alone("agent_only_first_fit") { return; }
+    let layout = serde_json::json!({"id": "agent", "type": "block", "content": {"agent": "focused"}});
+    let (view, cx) = open_window(cx, "size-probe", "export default () => null;", layout);
+    view.update_in(cx, |this, window, cx| {
+        this.folders.retain(|id, _| id == "size-probe");
+        this.model = crate::model::Model::default();
+        this.model.add_space("space", "test", "/", super::Tab::new("tab", "", "a", "probe-a"));
+        this.live.insert("probe-a".into(), serde_json::json!({"state": "live"}));
+        this.agent = Some("probe-a".into());
+        this.sync(window, cx);
+        assert!(!this.terms["a"].view.read(cx).lost);
+    });
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    cx.run_until_parked();
+    view.update(cx, |this, cx| {
+        let terminal = this.terms["a"].view.read(cx);
+        assert!(terminal.lost, "the drawn agent pane must attach before the deadline");
+        assert_ne!(terminal.dimensions(), (120, 40), "replay must use agent-block layout");
+    });
+}
+
+#[test]
 fn initial_pane_size_matches_the_rendered_terminal() {
     in_own_process("initial_pane_size");
 }
@@ -89,7 +171,12 @@ fn hidden_tabs_follow_the_window() {
 fn hidden_tabs_follow(cx: &mut gpui::TestAppContext) {
     use gpui::{px, size};
     if !running_alone("hidden_tabs_follow") { return; }
-    let main: serde_json::Value = serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap();
+    let mut main: serde_json::Value = serde_json::from_str(include_str!("../../defaults/layouts/main.json")).unwrap();
+    main["options"] = serde_json::json!({"gap":{"kind":"switch","label":"Wide gap","default":false,
+        "set":{"on":{"main":{"content":{"pane":{"gap":120}}}}}}});
+    main["children"].as_array_mut().unwrap().push(serde_json::json!({
+        "id":"click-target","type":"block","hidden":true,"size":{"px":0},"content":{"mod":"size-probe"}
+    }));
     let (view, cx) = open_window(cx, "size-probe", "export default () => null;", main);
     // Tab "a" has two panes side by side; tab "b" is the one shown.
     let mut root = crate::model::pane("a", "probe-a");
@@ -116,11 +203,35 @@ fn hidden_tabs_follow(cx: &mut gpui::TestAppContext) {
     let fitted = dims(cx);
     eprintln!("hidden tab: {before:?} before the window grew, {fitted:?} once it settled");
     assert_ne!(fitted, before, "a settled window must size the hidden tab's terminals");
+    view.update_in(cx, |this, window, cx| {
+        let root = &this.model.tab_of("a").unwrap().root;
+        let before_click = this.initial_size(root, "a", window).unwrap();
+        this.run("layout.show", serde_json::json!({"id":"click-target"}), window, cx);
+        let root = &this.model.tab_of("a").unwrap().root;
+        assert_eq!(this.initial_size(root, "a", window), Some(before_click));
+    });
+
+    let settings = crate::settings::path();
+    std::fs::write(&settings, r#"{"layouts":{"test":{"gap":true}}}"#).unwrap();
+    view.update_in(cx, |this, window, cx| {
+        this.watched.settings = None;
+        this.reload_config(window, cx);
+        let root = &this.model.tab_of("a").unwrap().root;
+        assert!(this.initial_size(root, "a", window).is_none(), "a new style cannot use old context bounds");
+        this.fit_hidden_tabs(window, cx);
+    });
+    assert_eq!(dims(cx), fitted);
+    cx.update(|window, cx| window.draw(cx).clear(cx));
+    view.update_in(cx, |this, window, cx| this.fit_hidden_tabs(window, cx));
+    assert_eq!(dims(cx), fitted, "the first measured tick must wait");
+    view.update_in(cx, |this, window, cx| this.fit_hidden_tabs(window, cx));
+    let with_gap = dims(cx);
+    assert!(with_gap.iter().zip(fitted).all(|(after, before)| after.0 < before.0 && after.1 == before.1));
     // Shown, the panes draw with the size they were given: nothing changes.
     view.update_in(cx, |this, window, cx| {
         this.model.select_tab("ta");
         this.sync(window, cx);
     });
     cx.update(|window, cx| window.draw(cx).clear(cx));
-    assert_eq!(dims(cx), fitted, "hidden tabs must have been sized as their panes draw them");
+    assert_eq!(dims(cx), with_gap, "hidden tabs must have been sized as their panes draw them");
 }

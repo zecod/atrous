@@ -17,11 +17,19 @@
 #
 # ATROUS_SANDBOX=<name> runs a second one side by side. ATROUS_BIN runs
 # another atrous (an installed copy, to try updates) instead of this build.
+# ATROUS_SANDBOX_USER_HOME gives the window a separate OS home.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
 name=${ATROUS_SANDBOX:-sandbox}
 root=/var/tmp/atrous-$name
+# A worktree can have the same name as its sandbox. In particular, down
+# must never treat that checkout as disposable.
+if [[ -e $root/.git ]]; then root=$root-sandbox; fi
+if [[ -e $root/.git ]]; then
+  echo "sandbox directory is a git checkout: $root" >&2
+  exit 1
+fi
 bin=${ATROUS_BIN:-$here/../target/debug/atrous}
 export ATC_SESSION=atrous-$name ATROUS_HOME=$root/home
 # The core's state (machines, terminals) lives and dies with the sandbox:
@@ -68,15 +76,16 @@ stop_window() {
 }
 
 start_window() {
-  (cd "$here/.." && cargo build)
+  (cd "$here/.." && cargo build --locked)
   start_display
   mkdir -p "$ATROUS_HOME" "$root/bin"
+  if [[ -n ${ATROUS_SANDBOX_USER_HOME:-} ]]; then mkdir -p "$ATROUS_SANDBOX_USER_HOME"; fi
   # Opening a link would reach the real browser: log it instead (`scripts/sandbox opened`).
   for opener in xdg-open open; do
     printf '#!/bin/sh\nprintf "%%s\\n" "$*" >>%q\n' "$root/opened" >"$root/bin/$opener"
     chmod +x "$root/bin/$opener"
   done
-  PATH=$root/bin:$PATH WAYLAND_DISPLAY= setsid "$bin" >"$root/app.log" 2>&1 </dev/null &
+  HOME=${ATROUS_SANDBOX_USER_HOME:-$HOME} PATH=$root/bin:$PATH WAYLAND_DISPLAY= setsid "$bin" >"$root/app.log" 2>&1 </dev/null &
   echo $! >"$root/pid"
   for _ in $(seq 100); do
     "$bin" status >/dev/null 2>&1 && { echo "sandbox $name is up on $DISPLAY (log: $root/app.log)"; return 0; }

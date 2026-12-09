@@ -229,6 +229,7 @@ printf 'dev PATH added' >> "$3"''')
             "core/crates/atrous-core/THIRD-PARTY-NOTICES", "core/scripts/mac-bundle",
             "core/distribution/macos-Info.plist",
             "assets/brand/atrous.svg", "assets/brand/Atrous.icns",
+            "distribution/uninstall.ps1",
         ]:
             destination = checkout / path
             destination.parent.mkdir(parents=True, exist_ok=True)
@@ -274,6 +275,11 @@ printf 'dev PATH added' >> "$3"''')
                         archive.extractfile(f"{prefix}/THIRD-PARTY-NOTICES-atrous-core").read(),
                         (ROOT / "core/crates/atrous-core/THIRD-PARTY-NOTICES").read_bytes(),
                     )
+                    if target == "windows-x86_64":
+                        self.assertEqual(
+                            archive.extractfile(f"{prefix}/uninstall.ps1").read(),
+                            (ROOT / "distribution/uninstall.ps1").read_bytes(),
+                        )
         self.stub("cargo", 'echo "unexpected build" >&2; exit 97')
         for name in ("LICENSE", "THIRD-PARTY-NOTICES", "core/crates/atrous-core/THIRD-PARTY-NOTICES"):
             notice = checkout / name

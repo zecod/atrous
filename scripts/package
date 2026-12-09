@@ -13,7 +13,7 @@
 #   APPLE_CERTIFICATE_P12 when available, otherwise ad hoc. The notarized
 #   DMG is a separate, non-blocking CI job.
 # Windows (Git Bash): a folder holding atrous.exe, atrous-core.exe, atc.exe
-# (a hard link to it), conpty\ and the icon.
+# (a hard link to it), conpty\, the icon and uninstall.ps1 (Installed Apps).
 # Windows has curl and tar too, so the app updates the same way.
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -73,7 +73,12 @@ out="dist/atrous-$target.tar.gz"
 if [[ $os == linux || $os == windows ]]; then
   dir="$work/atrous"
   mkdir -p "$dir"
-  if [[ $os == windows ]]; then cp "$bin/atrous.exe" "$dir/"; else cp "$bin/atrous" "$dir/"; fi
+  if [[ $os == windows ]]; then
+    # uninstall.ps1: the Installed Apps entry and its uninstaller.
+    cp "$bin/atrous.exe" distribution/uninstall.ps1 "$dir/"
+  else
+    cp "$bin/atrous" "$dir/"
+  fi
   scripts/stage-core "$dir" "$corebin"
   cp assets/brand/atrous.svg "$dir/atrous.svg"
   cp LICENSE THIRD-PARTY-NOTICES "$dir/"

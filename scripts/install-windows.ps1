@@ -24,6 +24,7 @@ function Install-AtrousFiles($Binary, $Icon, $Destination, $Core = $null) {
         New-Item -ItemType Directory -Path $stage -Force | Out-Null
         Copy-Item -LiteralPath $Binary -Destination "$stage\atrous.exe"
         Copy-Item -LiteralPath $Icon -Destination "$stage\atrous.svg"
+        Copy-Item -LiteralPath "$PSScriptRoot\..\distribution\uninstall.ps1" -Destination $stage
         if ($Core) {
             Copy-Item -LiteralPath (Join-Path $Core "atrous-core.exe") -Destination "$stage\atrous-core.exe"
             # atc.exe: the same file, as the core's own installer makes it.
@@ -69,6 +70,7 @@ function Install-AtrousFiles($Binary, $Icon, $Destination, $Core = $null) {
 # Dot-sourcing exposes only the file operation for isolated installer tests.
 if ($MyInvocation.InvocationName -eq '.') { return }
 $ErrorActionPreference = "Stop"
+. "$PSScriptRoot\..\distribution\uninstall.ps1"
 if ($env:OS -ne "Windows_NT") { throw "This installer requires Windows." }
 
 Push-Location "$PSScriptRoot\.."
@@ -76,6 +78,8 @@ try {
     & "$PSScriptRoot\build.ps1"
     $dir = Join-Path $env:LOCALAPPDATA "Programs\atrous"
     Install-AtrousFiles "target\release\atrous.exe" "assets\brand\atrous.svg" $dir "target\release"
+    $version = cargo pkgid --locked -p atrous
+    if ($LASTEXITCODE) { throw "Could not read Atrous's package version (exit $LASTEXITCODE)." }
 } finally {
     Pop-Location
 }
@@ -102,4 +106,5 @@ try {
     $key.Close()
 }
 if (($env:Path -split ";") -notcontains $dir) { $env:Path += ";$dir" }
+Register-AtrousUninstall $dir ($version -replace '^.*#(?:.*@)?', '')
 Write-Host "Installed atrous with atrous-core and atc in $dir. Quit and reopen Atrous to use the new build; its terminals keep running."

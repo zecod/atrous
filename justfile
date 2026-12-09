@@ -23,6 +23,14 @@ notices:
 pre-release: test docs-check
     #!/usr/bin/env bash
     set -euo pipefail
+    if ! cmp -s api/gpui-kit.d.ts api/released/gpui-kit.d.ts || ! cmp -s api/atrous.d.ts api/released/atrous.d.ts; then
+      echo "error: api/released/ is behind api/: run \`just api-bless\` before tagging so shipped API additions become part of the compatibility floor." >&2
+      exit 1
+    fi
+    if ! git diff --quiet HEAD -- api/; then
+      echo "error: api/ has uncommitted changes: commit the updated api/released/ floor before tagging." >&2
+      exit 1
+    fi
     version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
     last=$(git describe --tags --abbrev=0 --match 'v*')
     if grep -q "^## \[$version\]" CHANGELOG.md; then
@@ -53,10 +61,26 @@ build:
 build-app:
     cargo build --locked
 
+# Vendored gpui-base unit tests (Linux only; CI runs this on Linux alongside herdr-shell).
+[linux]
+test-base *args:
+    bash scripts/test-base {{args}}
+
+[linux]
 test:
     node --test scripts/accounts.test.mjs scripts/tmux.test.mjs scripts/skills.test.mjs
-    bun test scripts/files.test.ts scripts/picker.test.ts scripts/palette.test.ts scripts/agents.test.ts scripts/spaces.test.ts scripts/worktree.test.ts scripts/browser.test.ts scripts/trust.test.ts scripts/snap.test.ts scripts/subagents.test.ts
-    cargo test --locked
+    bun install --frozen-lockfile
+    bun run test:scripts
+    cargo test --locked -p atrous -p herdr-shell
+    bash scripts/test-base
+
+[macos]
+[windows]
+test:
+    node --test scripts/accounts.test.mjs scripts/tmux.test.mjs scripts/skills.test.mjs
+    bun install --frozen-lockfile
+    bun run test:scripts
+    cargo test --locked -p atrous -p herdr-shell
 
 # atrous-core's own tests (core/ is its own workspace).
 [unix]
@@ -71,6 +95,14 @@ test-core:
 
 docs-generate: build-app
     bun scripts/docs.ts generate
+
+# The mod API lock (api/): record what the build declares now, or make it
+# the released compatibility floor (api/released/).
+api-update:
+    cargo test --locked -p atrous --test api_lock update_api_baseline -- --ignored --nocapture
+
+api-bless:
+    cargo test --locked -p atrous --test api_lock bless_api_baseline -- --ignored --nocapture
 
 docs-check: build-app
     bun test scripts/docs.test.ts

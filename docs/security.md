@@ -30,8 +30,9 @@ Remote connections use SSH through the core.
 ## Updates and signing
 
 Installed releases check the latest GitHub release of zecod/atrous (its `manifest.json`), download an update, and check its SHA-256 checksum against that manifest before unpacking it. Until zecod/atrous has published a release, a check finds nothing.
-The app switches to the downloaded version on quit. Source builds do not update themselves.
-Core updates are handled separately by the core's updater.
+Settings → Updates picks how. In Automatic mode, the app downloads an update and switches to it on quit. Notify only fetches release metadata hourly and downloads on request. Off checks only on request. In Notify only and Off, a staged update applies when you choose Restart to update. Set `ATROUS_NO_UPDATE=1` to disable in-app checks and updates.
+On macOS, Finder and Dock launches don't inherit shell environment variables. Set `"updates": "off"` in `settings.json` to turn off automatic updates for GUI installs.
+Source builds do not update themselves. The core comes inside each release and updates with the app; there is no separate core update.
 
 A checksum from the same release detects a damaged download; it is not an independent signature on the manifest.
 The app does not verify a separate cryptographic signature on update manifests.

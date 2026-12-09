@@ -13,13 +13,13 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::Duration;
 
 #[cfg(any(target_os = "macos", all(test, unix)))]
 mod cli_link;
 
-static BIN: OnceLock<PathBuf> = OnceLock::new();
+static BIN: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 #[cfg(target_os = "macos")]
 pub fn install_cli_link() {
@@ -35,22 +35,73 @@ pub fn install_cli_link() {
 
 /// The core the app runs (`atc` until one is found).
 pub fn path() -> PathBuf {
-    BIN.get().cloned().unwrap_or_else(|| PathBuf::from(crate::brand::CORE_CLI))
+    BIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone().unwrap_or_else(|| PathBuf::from(crate::brand::CORE_CLI))
 }
 
-/// Uses this core from now on, and puts its folder first on PATH so mods'
-/// `core()` and anything the app runs find the same one.
+/// A command that runs the active atrous-core (on the host or inside WSL).
+pub fn command() -> Command {
+    command_for(&path())
+}
+
+/// A command that runs this core: inside WSL when WSL is active.
+fn command_for(bin: &Path) -> Command {
+    if crate::wsl::active().is_some() {
+        crate::wsl::command(bin, None)
+    } else {
+        crate::spawn::command(bin)
+    }
+}
+
+/// Uses this core from now on, and puts its folder on PATH ahead of any
+/// other `atc`, so mods' `core()` and anything the app runs find the same one.
 pub fn use_core(bin: PathBuf) {
-    if let Some(dir) = bin.parent() {
+    if crate::wsl::active().is_some() {
+        if let Some(dir) = bin.parent() {
+            crate::wsl::prepend_path(dir);
+        }
+    } else {
         let path = std::env::var_os("PATH").unwrap_or_default();
-        let mut dirs: Vec<PathBuf> = vec![dir.to_path_buf()];
-        dirs.extend(std::env::split_paths(&path).filter(|d| d != dir));
-        if let Ok(joined) = std::env::join_paths(dirs) {
+        if let Some(joined) = path_for_core(&path, &bin, &atc_names()) {
             // SAFETY: set once at start, before other threads read the environment.
             unsafe { std::env::set_var("PATH", joined) };
         }
     }
-    let _ = BIN.set(bin);
+    *BIN.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(bin);
+}
+
+/// PATH where `atc` finds `bin`, or None if it already does. The folder goes
+/// just before the first entry that may hold another `atc`, so NixOS keeps
+/// /run/wrappers/bin ahead of it.
+fn path_for_core(path: &std::ffi::OsStr, bin: &Path, atc_names: &[String]) -> Option<std::ffi::OsString> {
+    let dir = bin.parent()?;
+    let dirs: Vec<PathBuf> = if path.is_empty() { Vec::new() } else { std::env::split_paths(path).collect() };
+    // Relative entries (``, `.`) are another folder in each pane: assume an `atc` there.
+    // Shells pick different names, so another folder is ours only if every `atc` in it is the core.
+    let atcs_in = |d: &Path| atc_names.iter().map(|name| d.join(name)).filter(|atc| atc.is_file()).collect::<Vec<_>>();
+    let stop = dirs.iter().position(|d| d.is_relative() || !atcs_in(d).is_empty());
+    if let Some(d) = stop.map(|i| &dirs[i])
+        && d.is_absolute()
+        && (d == dir || bin.canonicalize().is_ok_and(|core| atcs_in(d).iter().all(|atc| atc.canonicalize().is_ok_and(|atc| atc == core))))
+    {
+        return None;
+    }
+    let (before, after) = dirs.split_at(stop.unwrap_or(0));
+    let others = |d: &&PathBuf| *d != dir;
+    let dirs = before.iter().filter(others).map(PathBuf::as_path).chain([dir]).chain(after.iter().filter(others).map(PathBuf::as_path));
+    std::env::join_paths(dirs).ok()
+}
+
+/// The file names a shell runs for `atc`.
+fn atc_names() -> Vec<String> {
+    if cfg!(windows) { pathext_names(&std::env::var("PATHEXT").unwrap_or_default()) } else { vec![crate::brand::CORE_CLI.into()] }
+}
+
+/// Windows shells try each PATHEXT extension, and PowerShell also runs
+/// `.ps1` scripts, so an earlier `atc.cmd` or `atc.ps1` wins over our `atc.exe`.
+fn pathext_names(pathext: &str) -> Vec<String> {
+    let pathext = if pathext.trim().is_empty() { ".COM;.EXE;.BAT;.CMD" } else { pathext };
+    let exts = pathext.split(';').map(str::trim).filter(|ext| !ext.is_empty());
+    exts.chain([".ps1"]).map(|ext| format!("{}{}", crate::brand::CORE_CLI, ext.to_ascii_lowercase())).collect()
 }
 
 /// Finder and Dock launches don't inherit the person's shell PATH.
@@ -79,6 +130,9 @@ fn merged_path(login: Option<&std::ffi::OsStr>, usual: &[PathBuf], current: &std
 
 /// `atc X.Y.Z` if this binary is atrous-core and runs.
 pub fn version(bin: &Path) -> Option<String> {
+    if crate::wsl::active().is_some() {
+        return crate::wsl::version(bin).ok().flatten();
+    }
     let out = crate::spawn::command(bin).arg("--version").stdin(Stdio::null()).stderr(Stdio::null()).output().ok()?;
     let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
     (out.status.success() && text.starts_with("atc ")).then_some(text)
@@ -131,8 +185,15 @@ pub fn ensure_atc() {
     }
 }
 
-/// The first atrous-core found, or None.
-pub fn find(configured: Option<&str>) -> Option<PathBuf> {
+/// The first atrous-core found, or None; WSL reachability failures remain errors.
+pub fn find(configured: Option<&str>) -> Result<Option<PathBuf>, String> {
+    if crate::wsl::active().is_some() {
+        return crate::wsl::find_core(configured);
+    }
+    Ok(find_host(configured))
+}
+
+fn find_host(configured: Option<&str>) -> Option<PathBuf> {
     let home = crate::mods::home();
     let pick = |candidates: Vec<PathBuf>| candidates.into_iter().filter(|c| c.is_file()).find(|c| version(c).is_some());
     // Tests: ATROUS_CORE_DIRS replaces every place Atrous would look.
@@ -199,8 +260,8 @@ fn login_shell_path() -> Option<std::ffi::OsString> {
         return None;
     }
     let shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/sh".into());
-    let mut child = Command::new(shell)
-        .args(["-lc", "printf %s \"$PATH\""])
+    let mut child = crate::spawn::detached_command(shell)
+        .args(["-lc", "printf 'atrous-path[%s]atrous-path' \"$PATH\""])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -220,7 +281,26 @@ fn login_shell_path() -> Option<std::ffi::OsString> {
     }
     let mut out = String::new();
     std::io::Read::read_to_string(&mut child.stdout.take()?, &mut out).ok()?;
-    Some(out.into())
+    login_path_answer(&out)
+}
+
+/// The PATH inside the probe's frame: a chatty profile prints around it, and a shell that
+/// doesn't speak sh (nushell) answers an error, nothing, or `$PATH` literally.
+fn login_path_answer(out: &str) -> Option<std::ffi::OsString> {
+    let (_, rest) = out.split_once("atrous-path[")?;
+    let (path, _) = rest.rsplit_once("]atrous-path")?;
+    (!path.is_empty() && path != "$PATH").then(|| path.into())
+}
+
+/// Installs atrous-core inside the active WSL distribution: Atrous's Linux
+/// release, with its own installer (the app and its core into
+/// ~/.local/share/atrous, `atc` in ~/.local/bin). On the host there is
+/// nothing to install: the core ships inside Atrous.
+pub fn install_in_wsl() -> Result<PathBuf, String> {
+    if crate::wsl::active().is_none() {
+        return Err("atrous-core ships inside Atrous: reinstall Atrous to get it back".into());
+    }
+    crate::wsl::install_core(&crate::brand::app_latest("install.sh"))
 }
 
 /// The running core hands over to the bundled one when it is older, or as
@@ -278,9 +358,9 @@ pub fn handover() -> Result<Option<String>, String> {
 
 /// Restarts the running core into `bin` the planned way (`atc server
 /// restart`): every terminal keeps running, and the core comes back from
-/// this binary. Ok: the version it runs now.
+/// this binary (inside WSL when WSL is active). Ok: the version it runs now.
 pub fn restart_into(bin: &Path) -> Result<String, String> {
-    let out = crate::spawn::command(bin)
+    let out = command_for(bin)
         .args(["server", "restart", "--json"])
         .stdin(Stdio::null())
         .output()
@@ -291,12 +371,25 @@ pub fn restart_into(bin: &Path) -> Result<String, String> {
     }
     let err: serde_json::Value = serde_json::from_slice(&out.stderr).unwrap_or_default();
     let message = err.pointer("/error/message").and_then(|v| v.as_str()).map(str::to_owned);
-    Err(message.unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_owned()))
+    let hint = err.pointer("/error/hint").and_then(|v| v.as_str()).map(|h| format!(" ({h})")).unwrap_or_default();
+    Err(message.map(|m| m + &hint).unwrap_or_else(|| String::from_utf8_lossy(&out.stderr).trim().to_owned()))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_shell_answer_is_the_path_inside_the_frame() {
+        for path in ["/opt/homebrew/bin:/usr/bin::/bin", ".:/custom/agents/bin:/usr/bin", "~/bin:/opt/$x/bin:bin", ":/usr/bin:", ":"] {
+            let framed = format!("Welcome!\natrous-path[{path}]atrous-path\nbye\n");
+            assert_eq!(login_path_answer(&framed).as_deref(), Some(std::ffi::OsStr::new(path)), "{path:?}");
+        }
+        // What nushell answers, a shell that printed nothing, and an unexpanded PATH.
+        for garbage in ["Error: nu::parser::missing_flag_param", "", "/usr/bin:/bin", "atrous-path[]atrous-path", "atrous-path[$PATH]atrous-path"] {
+            assert_eq!(login_path_answer(garbage), None, "{garbage:?}");
+        }
+    }
 
     #[cfg(target_os = "macos")]
     #[test]
@@ -347,6 +440,38 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn setup_can_replace_an_unusable_core_before_reconnecting() {
+        const CHILD: &str = "ATROUS_TEST_RESELECT_CORE";
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "core_bin::tests::setup_can_replace_an_unusable_core_before_reconnecting", "--nocapture"])
+                .env(CHILD, "1").output().unwrap();
+            assert!(output.status.success(), "{}\n{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+        let root = std::env::temp_dir().join(format!("atrous-core-reselect-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let bad = root.join("bad-atc");
+        std::fs::write(&bad, "#!/bin/sh\nif [ \"$1\" = --version ]; then echo atc 0.1.18; exit; fi\nread hello\necho unusable >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
+        for replacement in ["chosen", "installed"] {
+            use_core(find(Some(bad.to_str().unwrap())).unwrap().unwrap());
+            assert!(crate::hc::Core::connect().is_err());
+            let good = root.join(replacement);
+            let hello = serde_json::json!({"result": {"selected": replacement}});
+            std::fs::write(&good, format!("#!/bin/sh\nread hello\necho '{hello}'\n")).unwrap();
+            std::fs::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
+            use_core(good.clone());
+            let core = crate::hc::Core::connect().unwrap_or_else(|e| panic!("{replacement}: {e:#}"));
+            assert_eq!(path(), good);
+            assert_eq!(core.hello["selected"], replacement);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn startup_path_keeps_shell_order_and_falls_back_to_usual_dirs() {
         let usual = [PathBuf::from("/home/test/.local/bin"), PathBuf::from("/opt/homebrew/bin")];
@@ -368,6 +493,105 @@ mod tests {
         assert_eq!(version(&dir.join("hc")), None);
         let real = dir.join("atrous-core");
         assert_eq!(version(&real).as_deref(), Some("atc 0.1.1"));
-        assert_eq!(find(Some(real.to_str().unwrap())), Some(real));
+        assert_eq!(find(Some(real.to_str().unwrap())), Ok(Some(real)));
+    }
+
+    /// Folders under a fresh temp root, each holding the named (empty) programs.
+    fn bin_dirs(test: &str, dirs: &[(&str, &[&str])]) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("atrous-core-path-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for (dir, programs) in dirs {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+            for program in *programs {
+                std::fs::write(root.join(dir).join(format!("{program}{}", std::env::consts::EXE_SUFFIX)), "").unwrap();
+            }
+        }
+        root
+    }
+
+    fn path_of(root: &Path, dirs: &[&str]) -> std::ffi::OsString {
+        std::env::join_paths(dirs.iter().map(|d| if d.is_empty() { PathBuf::new() } else { root.join(d) })).unwrap()
+    }
+
+    fn core_in(root: &Path, dir: &str) -> PathBuf {
+        root.join(dir).join(format!("atrous-core{}", std::env::consts::EXE_SUFFIX))
+    }
+
+    #[test]
+    fn path_stays_when_the_core_is_already_first() {
+        let root = bin_dirs("first", &[("core", &["atrous-core", "atc"]), ("wrappers", &["sudo"])]);
+        assert_eq!(path_for_core(&path_of(&root, &["core", "wrappers"]), &core_in(&root, "core"), &atc_names()), None);
+    }
+
+    #[test]
+    fn path_keeps_nixos_wrappers_ahead_of_the_core() {
+        let root = bin_dirs("nixos", &[("wrappers", &["sudo"]), ("sw", &["atrous-core", "atc", "sudo"])]);
+        assert_eq!(path_for_core(&path_of(&root, &["wrappers", "sw"]), &core_in(&root, "sw"), &atc_names()), None);
+    }
+
+    #[test]
+    fn path_moves_the_core_just_ahead_of_another_atc() {
+        let root = bin_dirs("shadow", &[("wrappers", &["sudo"]), ("wm", &["atc"]), ("core", &["atrous-core", "atc"])]);
+        let path = path_for_core(&path_of(&root, &["wrappers", "wm", "core"]), &core_in(&root, "core"), &atc_names());
+        assert_eq!(path, Some(path_of(&root, &["wrappers", "core", "wm"])));
+    }
+
+    #[test]
+    fn windows_counts_every_pathext_atc_and_powershell_scripts() {
+        assert_eq!(pathext_names(".COM;.EXE;.BAT;.CMD;.PY"), ["atc.com", "atc.exe", "atc.bat", "atc.cmd", "atc.py", "atc.ps1"]);
+        assert_eq!(pathext_names(""), ["atc.com", "atc.exe", "atc.bat", "atc.cmd", "atc.ps1"]);
+    }
+
+    #[test]
+    fn path_moves_the_core_ahead_of_an_earlier_powershell_script() {
+        let root = bin_dirs("ps1", &[("tools", &[]), ("core", &["atrous-core"])]);
+        std::fs::write(root.join("tools/atc.ps1"), "").unwrap();
+        std::fs::write(root.join("core/atc.exe"), "").unwrap();
+        let path = path_for_core(&path_of(&root, &["tools", "core"]), &core_in(&root, "core"), &pathext_names(""));
+        assert_eq!(path, Some(path_of(&root, &["core", "tools"])));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn path_stays_when_an_earlier_atc_is_the_same_core() {
+        let root = bin_dirs("link", &[("core", &["atrous-core"]), ("links", &[])]);
+        std::os::unix::fs::symlink(core_in(&root, "core"), root.join("links/atc")).unwrap();
+        assert_eq!(path_for_core(&path_of(&root, &["links", "core"]), &core_in(&root, "core"), &atc_names()), None);
+    }
+
+    /// cmd may run the linked `atc.exe` while PowerShell runs the other `atc.ps1`.
+    #[cfg(unix)]
+    #[test]
+    fn path_moves_the_core_ahead_of_a_link_folder_with_another_atc() {
+        let root = bin_dirs("mixed", &[("core", &["atrous-core"]), ("links", &[])]);
+        std::os::unix::fs::symlink(core_in(&root, "core"), root.join("links/atc.exe")).unwrap();
+        let path = path_of(&root, &["links", "core"]);
+        assert_eq!(path_for_core(&path, &core_in(&root, "core"), &pathext_names("")), None);
+        std::fs::write(root.join("links/atc.ps1"), "").unwrap();
+        assert_eq!(path_for_core(&path, &core_in(&root, "core"), &pathext_names("")), Some(path_of(&root, &["core", "links"])));
+    }
+
+    /// `""` and `tools` are a different folder in each pane, so either may hold another `atc`.
+    #[test]
+    fn path_moves_the_core_ahead_of_relative_entries_and_keeps_them() {
+        let root = bin_dirs("relative", &[("wrappers", &["sudo"]), ("core", &["atrous-core", "atc"])]);
+        let path_with = |dirs: [&Path; 4]| std::env::join_paths(dirs).unwrap();
+        let (wrappers, core) = (root.join("wrappers"), root.join("core"));
+        let path = path_for_core(&path_with([&wrappers, "".as_ref(), "tools".as_ref(), &core]), &core_in(&root, "core"), &atc_names());
+        assert_eq!(path, Some(path_with([&wrappers, &core, "".as_ref(), "tools".as_ref()])));
+    }
+
+    #[test]
+    fn path_gets_a_missing_core_first() {
+        let root = bin_dirs("missing", &[("wrappers", &["sudo"]), ("other", &[]), ("core", &["atrous-core", "atc"])]);
+        let path = path_for_core(&path_of(&root, &["wrappers", "other"]), &core_in(&root, "core"), &atc_names());
+        assert_eq!(path, Some(path_of(&root, &["core", "wrappers", "other"])));
+    }
+
+    #[test]
+    fn path_is_just_the_core_when_empty() {
+        let root = bin_dirs("empty", &[("core", &["atrous-core", "atc"])]);
+        let path = path_for_core(std::ffi::OsStr::new(""), &core_in(&root, "core"), &atc_names());
+        assert_eq!(path, Some(root.join("core").into_os_string()));
     }
 }

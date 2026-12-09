@@ -1,7 +1,9 @@
 //! The frame's core screens, shown instead of the main window until a core
 //! that can serve this app runs. Atrous ships its core, so these show only
-//! on a damaged install or a build without one:
+//! on a damaged install, a build without one, or with WSL:
 //! - none found (core_bin.rs): reinstall Atrous, or point at an atrous-core;
+//!   in WSL, install Atrous's Linux release there for me;
+//! - can't connect: why, and retry;
 //! - too old (or missing a method the app calls): restart it from the core
 //!   Atrous ships (`atc server restart`, terminals kept);
 //! - a newer generation than this app speaks: update the app.
@@ -17,10 +19,43 @@ use std::sync::Arc;
 
 const ICON: &[u8] = include_bytes!("../assets/brand/atrous-128.png");
 
+/// Atrous's Linux installer, as it runs inside WSL.
+fn linux_install() -> String {
+    format!("curl -fsSL {} | sh", crate::brand::app_latest("install.sh"))
+}
+
 /// What's missing before the main window can open.
 pub enum Need {
     Install,
+    Connect(String),
     Fix(Mismatch),
+}
+
+impl Need {
+    pub fn connection(error: anyhow::Error) -> Self {
+        match error.downcast_ref::<crate::hc::ConnectError>() {
+            Some(error) => Self::Connect(error.to_string()),
+            None => Self::Install,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Need;
+
+    #[test]
+    fn unreadable_core_connections_offer_installation_instead_of_retry() {
+        let error = anyhow::anyhow!("bad hello reply from core: EOF");
+        assert!(matches!(Need::connection(error), Need::Install));
+    }
+
+    #[test]
+    fn structured_core_errors_keep_the_recovery_hint_and_retry() {
+        let message = "the core pipe cannot be accessed\n\ntry again without elevation";
+        let error = anyhow::Error::new(crate::hc::ConnectError(message.into())).context("connecting");
+        assert!(matches!(Need::connection(error), Need::Connect(text) if text == message));
+    }
 }
 
 enum State {
@@ -53,87 +88,124 @@ pub fn open(need: Need, requests: async_channel::Receiver<Request>, cx: &mut App
 }
 
 impl Setup {
-    /// Connects to the core; if it serves this app, closes this window and
-    /// opens the main one, else says what's still needed.
+    /// All discovery, version probes and connection handshakes run off the UI thread.
     fn start(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        match Core::connect() {
-            Ok(core) => match crate::hc::check(&core.hello) {
-                Ok(()) => {
-                    let Some(requests) = self.requests.take() else { return };
-                    window.remove_window();
-                    crate::open_main(core, requests, cx);
-                    return;
-                }
-                Err(m) => {
-                    self.need = Need::Fix(m);
-                    self.state = State::Ready;
-                }
-            },
-            Err(e) => self.state = State::Failed(format!("atrous-core is there but didn't start: {e:#}")),
-        }
-        cx.notify();
+        self.run("Connecting to atrous-core…", || Ok((None, None)), window, cx);
     }
 
-    /// Runs `work` off the UI thread, then `start` again (or shows the error).
-    fn run(&mut self, label: &'static str, work: fn() -> Result<Option<PathBuf>, String>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Runs `work` and reconnects off the UI thread, then applies the result once.
+    fn run(&mut self, label: &'static str, work: impl FnOnce() -> Result<(Option<PathBuf>, Option<String>), String> + Send + 'static, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.state, State::Busy(_)) { return; }
         self.state = State::Busy(label);
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let result = cx.background_executor().spawn(async move { work() }).await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(bin) => {
-                    if let Some(bin) = bin {
-                        crate::core_bin::use_core(bin);
+            let result = cx.background_executor().spawn(async move {
+                work().map(|(bin, warning)| (connect(bin), warning))
+            }).await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok((Ok(core), warning)) => {
+                        let Some(requests) = this.requests.take() else { return; };
+                        window.remove_window();
+                        crate::open_main(core, requests, cx);
+                        if let Some(error) = warning {
+                            crate::mods::request(Request::OpenOverlay {
+                                id: crate::mods::new_overlay_id(),
+                                spec: serde_json::json!({
+                                    "kind": "toast",
+                                    "notification": {
+                                        "title": "Core choice could not be saved",
+                                        "body": format!("Atrous is using the selected core for this launch. {error}"),
+                                        "level": "warning",
+                                    }
+                                }),
+                            });
+                        }
+                        return;
                     }
-                    this.start(window, cx);
+                    Ok((Err(need), warning)) => {
+                        this.need = need;
+                        this.state = warning.map_or(State::Ready, State::Failed);
+                    }
+                    Err(error) => this.state = State::Failed(error),
                 }
-                Err(e) => {
-                    this.state = State::Failed(e);
-                    cx.notify();
-                }
+                cx.notify();
             });
         })
         .detach();
     }
 
+    /// WSL only: installs Atrous's Linux release in the distribution.
+    fn install(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.run("Installing atrous-core in WSL…", || crate::core_bin::install_in_wsl().map(|bin| (Some(bin), None)), window, cx);
+    }
+
     /// The running core is too old for this app: it restarts from the core
-    /// Atrous ships, the planned way, so every terminal keeps running.
+    /// Atrous ships (in WSL, the one there), the planned way, so every
+    /// terminal keeps running.
     fn update(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.run("Restarting atrous-core… your terminals keep running.", || {
-            let bin = crate::core_bin::bundled().unwrap_or_else(crate::core_bin::path);
-            crate::core_bin::restart_into(&bin).map(|_| None)
+            let bin = if crate::wsl::active().is_some() {
+                crate::core_bin::path()
+            } else {
+                crate::core_bin::bundled().unwrap_or_else(crate::core_bin::path)
+            };
+            crate::core_bin::restart_into(&bin).map(|_| (None, None))
         }, window, cx);
     }
 
     fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.state, State::Busy(_)) { return; }
+        self.state = State::Busy("Choosing atrous-core…");
+        cx.notify();
         let paths = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Use this atrous-core".into()) });
         cx.spawn_in(window, async move |this, cx| {
-            let Ok(Ok(Some(paths))) = paths.await else { return };
-            let Some(bin) = paths.into_iter().next() else { return };
+            let paths = paths.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                if crate::core_bin::version(&bin).is_none() {
-                    this.state = State::Failed(format!("{} isn't atrous-core (it should answer `--version` with `atc …`)", bin.display()));
-                    cx.notify();
-                    return;
-                }
-                // Remembered: next time Atrous looks there first.
-                let mut person = settings::load_person().unwrap_or_default();
-                person.core = Some(bin.to_string_lossy().into_owned());
-                let _ = settings::write_person(&person);
-                crate::core_bin::use_core(bin);
-                this.start(window, cx);
+                this.state = State::Ready;
+                cx.notify();
+                let Ok(Ok(Some(paths))) = paths else { return; };
+                let Some(bin) = paths.into_iter().next() else { return; };
+                this.run("Checking atrous-core…", move || choose_core(bin).map(|(bin, warning)| (Some(bin), warning)), window, cx);
             });
         })
         .detach();
     }
 
+    fn use_windows(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = settings::clear_wsl() {
+            self.state = State::Failed(format!("Cannot save settings: {e}"));
+            cx.notify();
+            return;
+        }
+        if !crate::update::relaunch() {
+            self.state = State::Failed("Cannot restart Atrous. Close and reopen it to continue without WSL.".into());
+            cx.notify();
+            return;
+        }
+        cx.quit();
+    }
+
     /// Title, what's going on, and the line under the buttons.
     fn words(&self) -> (String, String, String) {
+        let wsl = crate::wsl::active();
         match &self.need {
-            Need::Install => (
-                "Atrous's core is missing".into(),
-                "atrous-core runs your terminals and agents, and keeps them alive when this window closes. It ships inside Atrous, but this install doesn't have it.".into(),
-                format!("Reinstall Atrous ({}), or point at an atrous-core you built.", crate::brand::app_install_command()),
+            Need::Install => match wsl {
+                Some(d) => (
+                    format!("Atrous needs atrous-core in {d}"),
+                    format!("atrous-core runs your terminals and agents, and keeps them alive when this window closes. Atrous couldn't find it in WSL ({d})."),
+                    format!("Install it for me runs Atrous's Linux installer there (atc in ~/.local/bin): {}", linux_install()),
+                ),
+                None => (
+                    "Atrous's core is missing".into(),
+                    "atrous-core runs your terminals and agents, and keeps them alive when this window closes. It ships inside Atrous, but this install doesn't have it.".into(),
+                    format!("Reinstall Atrous ({}), or point at an atrous-core you built.", crate::brand::app_install_command()),
+                ),
+            },
+            Need::Connect(error) => (
+                wsl.map_or_else(|| "Atrous can't connect to atrous-core".into(), |d| format!("Atrous can't reach WSL ({d}) or its atrous-core")),
+                error.clone(),
+                "Once you've resolved this, try again.".into(),
             ),
             Need::Fix(Mismatch::TooOld { have, need }) => (
                 "Atrous needs a newer atrous-core".into(),
@@ -152,6 +224,35 @@ impl Setup {
             ),
         }
     }
+}
+
+/// Blocking setup work, shared by retry, install, update and file selection.
+fn connect(bin: Option<PathBuf>) -> Result<Arc<Core>, Need> {
+    if let Some(bin) = bin {
+        crate::core_bin::use_core(bin);
+    } else if crate::wsl::active().is_some() {
+        let configured = settings::load_connection_choices().ok().and_then(|p| p.core);
+        let bin = crate::core_bin::find(configured.as_deref())
+            .map_err(Need::Connect)?.ok_or(Need::Install)?;
+        crate::core_bin::use_core(bin);
+    }
+    let core = Core::connect().map_err(Need::connection)?;
+    crate::hc::check(&core.hello).map_err(Need::Fix)?;
+    Ok(core)
+}
+
+fn choose_core(bin: PathBuf) -> Result<(PathBuf, Option<String>), String> {
+    let bin = PathBuf::from(crate::wsl::linux_path_if_active(&bin)?);
+    let version = if crate::wsl::active().is_some() {
+        crate::wsl::version(&bin)?
+    } else {
+        crate::core_bin::version(&bin)
+    };
+    if version.is_none() {
+        return Err(format!("{} isn't atrous-core (it should answer `--version` with `atc …`)", bin.display()));
+    }
+    let warning = settings::remember_core(&bin.to_string_lossy()).err().map(|e| format!("Cannot save settings: {e}"));
+    Ok((bin, warning))
 }
 
 fn button(id: &'static str, label: &'static str, primary: bool) -> Stateful<Div> {
@@ -174,19 +275,29 @@ impl Render for Setup {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = matches!(self.state, State::Busy(_));
         let (title, body, foot) = self.words();
+        let wsl = crate::wsl::active().is_some();
         let actions = match &self.need {
             Need::Install => div()
                 .flex()
                 .gap(px(10.0))
-                .child(button("choose", "I have it somewhere…", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.choose(w, cx))))),
+                .when(wsl, |d| d.child(button("install", "Install it for me", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.install(w, cx))))))
+                .child(button("choose", "I have it somewhere…", !wsl).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.choose(w, cx)))))
+                .when(wsl, |d| d.child(button("use-windows", "Continue without WSL", false).when(!busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.use_windows(cx)))))),
+            Need::Connect(_) => div()
+                .flex()
+                .gap(px(10.0))
+                .child(button("retry", "Retry", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.start(w, cx)))))
+                .when(wsl, |d| d.child(button("use-windows", "Continue without WSL", false).when(!busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.use_windows(cx)))))),
             Need::Fix(Mismatch::Newer { .. }) => div()
                 .flex()
                 .gap(px(10.0))
-                .child(button("quit", "Quit", false).on_click(cx.listener(|_, _, _, cx| cx.quit()))),
+                .child(button("quit", "Quit", false).on_click(cx.listener(|_, _, _, cx| cx.quit())))
+                .when(wsl, |d| d.child(button("use-windows", "Continue without WSL", false).on_click(cx.listener(|this, _, _, cx| this.use_windows(cx))))),
             Need::Fix(_) => div()
                 .flex()
                 .gap(px(10.0))
-                .child(button("update", "Restart atrous-core", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.update(w, cx))))),
+                .child(button("update", "Restart atrous-core", true).when(!busy, |d| d.on_click(cx.listener(|this, _, w, cx| this.update(w, cx)))))
+                .when(wsl, |d| d.child(button("use-windows", "Continue without WSL", false).when(!busy, |d| d.on_click(cx.listener(|this, _, _, cx| this.use_windows(cx)))))),
         };
         div()
             .size_full()
@@ -207,8 +318,10 @@ impl Render for Setup {
                             .flex()
                             .items_center()
                             .gap(px(14.0))
-                            .child(img(self.icon.clone()).w(px(48.0)).h(px(48.0)))
-                            .child(div().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(title)),
+                            .child(img(self.icon.clone()).w(px(48.0)).h(px(48.0)).flex_shrink_0())
+                            // Constrain the title to the space beside the icon so long
+                            // WSL distro names wrap instead of widening the whole row.
+                            .child(div().flex_1().min_w_0().text_size(px(22.0)).font_weight(FontWeight::SEMIBOLD).child(title)),
                     )
                     .child(div().text_size(px(14.0)).line_height(px(21.0)).text_color(c("muted")).child(body))
                     .child(actions)
