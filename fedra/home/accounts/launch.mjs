@@ -134,6 +134,137 @@ async function claudeSettings(args, dir) {
   return settingsArgs(args, file);
 }
 
+/** `env` with `dir` first on its PATH (Windows names it Path, any case). */
+export function withPath(env, dir, platform = process.platform) {
+  const key = Object.keys(env).find(k => platform === "win32" ? k.toUpperCase() === "PATH" : k === "PATH") ?? "PATH";
+  return { ...env, [key]: env[key] ? `${dir}${platform === "win32" ? ";" : ":"}${env[key]}` : dir };
+}
+
+/**
+ * Agent teams: Claude Code's teammates as Atrous panes beside this one (tmux.mjs), through the
+ * `tmux` the app keeps in <home>/bin. { args, env } for that, or null: not a Claude Code in an
+ * Atrous terminal, no `tmux` there, or the person chose a teammate mode (flag, settings, /config).
+ */
+export async function teammatePanes({ args, env, config, cwd, home, platform = process.platform }) {
+  if (!env.ATC_TERMINAL_ID || args.some(a => /^(?:--teammate-mode(?:=|$)|--print(?:=|$)|-p$)/.test(a))) return null;
+  const bin = path.join(home, "bin");
+  if (!await exists(path.join(bin, platform === "win32" ? "tmux.exe" : "tmux"))) return null;
+  // /config writes the global config: <config>/.claude.json, or ~/.claude.json beside ~/.claude.
+  const own = [path.join(config, "settings.json"), path.join(config, ".claude.json"), path.join(cwd, ".claude", "settings.json"), path.join(cwd, ".claude", "settings.local.json")];
+  if (path.resolve(config) === path.resolve(os.homedir(), ".claude")) own.push(path.join(os.homedir(), ".claude.json"));
+  for (const file of own) if ((await readJson(file))?.teammateMode) return null;
+  return { args: ["--teammate-mode", "tmux", ...args], env: { ...withPath(env, bin, platform), ATROUS_NODE: process.execPath } };
+}
+
+const sameDir = (a, b, platform) => {
+  const n = p => path.resolve(String(p).replace(/^\\\\\?\\/, ""));
+  return platform === "win32" ? n(a).toLowerCase() === n(b).toLowerCase() : n(a) === n(b);
+};
+
+/**
+ * Fedra's agent skills (<home>/skills: atrous-browser, atrous-agents) for a Claude Code started
+ * inside Atrous, as a plugin for that session only (--plugin-dir): a Claude Code in any other
+ * terminal (Ghostty, iTerm, VS Code) never sees them, and nothing goes in ~/.claude/skills.
+ * <home>/data/claude-plugin is that plugin: its manifest, and a link (junction on Windows) per
+ * skill the person hasn't switched off (shared.json "<name>.link": false). Its folder, or null.
+ */
+export async function claudePlugin({ home, env, platform = process.platform }) {
+  if (!env.ATC_TERMINAL_ID) return null;
+  const shipped = path.join(home, "skills");
+  let names;
+  try { names = (await fs.readdir(shipped, { withFileTypes: true })).filter(d => d.isDirectory() && !d.name.startsWith(".")).map(d => d.name); }
+  catch { return null; }
+  const shared = await readJson(path.join(home, "shared.json")) ?? {};
+  const want = [];
+  for (const name of names) if (shared[`${name}.link`] !== false && await exists(path.join(shipped, name, "SKILL.md"))) want.push(name);
+  if (!want.length) return null;
+  const root = path.join(home, "data", "claude-plugin"), skills = path.join(root, "skills");
+  await fs.mkdir(path.join(root, ".claude-plugin"), { recursive: true });
+  await fs.mkdir(skills, { recursive: true });
+  const manifest = JSON.stringify({ name: "atrous", description: "Atrous's skills for the agents it runs: its Browser panel, and other agents by their Atrous ID.", author: { name: "Atrous" } }, null, 2);
+  const file = path.join(root, ".claude-plugin", "plugin.json");
+  if (await fs.readFile(file, "utf8").catch(() => null) !== manifest) await fs.writeFile(file, manifest);
+  for (const name of new Set([...want, ...await fs.readdir(skills).catch(() => [])])) {
+    const at = path.join(skills, name), to = path.join(shipped, name);
+    let st = null;
+    try { st = await fs.lstat(at); } catch {}
+    if (st && !st.isSymbolicLink()) continue; // not a link of ours: left alone
+    const target = st ? await fs.readlink(at).catch(() => null) : null;
+    if (want.includes(name) && target && sameDir(target, to, platform)) continue;
+    // Several launches at once: a link another one just made is as good.
+    if (st) await (platform === "win32" ? fs.rmdir(at) : fs.unlink(at)).catch(() => {});
+    if (want.includes(name)) await fs.symlink(to, at, platform === "win32" ? "junction" : "dir").catch(e => { if (e.code !== "EEXIST") throw e; });
+  }
+  return root;
+}
+
+const TURN_OVER = new Set(["end_turn", "stop_sequence", "max_tokens", "refusal"]);
+const rowText = row => {
+  const c = row.message?.content;
+  return typeof c === "string" ? c : Array.isArray(c) ? c.filter(b => b?.type === "text").map(b => b.text).join("") : "";
+};
+
+/**
+ * Whether a Claude Code session's own turn (its main thread, not its subagents or teammates) is
+ * running, from its transcript's lines (file order, JSON text or parsed): "working", "idle", or
+ * null when none of them says. The last of these decides: a model call (`api-request`, main
+ * thread) or a reply that goes on (tool use) is working; a reply that ends the turn, the turn's
+ * end (`stop_hook_summary`, `turn_duration`) or an interruption is idle.
+ */
+export function claudeTurn(lines) {
+  for (let i = lines.length - 1; i >= 0; i--) {
+    let row = lines[i];
+    if (typeof row === "string") { try { row = JSON.parse(row); } catch { continue; } }
+    if (!row || typeof row !== "object" || row.isSidechain || row.agentId) continue;
+    if (row.type === "system" && (row.subtype === "stop_hook_summary" || row.subtype === "turn_duration")) return "idle";
+    if (row.type === "api-request") {
+      if (String(row.querySource ?? "repl_main_thread").startsWith("repl_main_thread")) return "working";
+    } else if (row.type === "assistant") {
+      return row.isApiErrorMessage || TURN_OVER.has(row.message?.stop_reason) ? "idle" : "working";
+    } else if (row.type === "user" && /^\[Request interrupted by user/.test(rowText(row))) return "idle";
+  }
+  return null;
+}
+
+async function transcriptTurn(file) {
+  let handle;
+  try {
+    handle = await fs.open(file, "r");
+    const { size } = await handle.stat();
+    // Model call records can be large: the last 64 KB usually decide, else the last MB.
+    for (const want of [64_000, 1_000_000]) {
+      const n = Math.min(want, size), buffer = Buffer.alloc(n);
+      await handle.read(buffer, 0, n, size - n);
+      const turn = claudeTurn(buffer.toString("utf8").split("\n"));
+      if (turn || n === size) return turn;
+    }
+    return null;
+  } catch { return null; } finally { await handle?.close(); }
+}
+
+/**
+ * Agent teams: Claude Code counts a teammate in a pane of its own as never idle (2.1.322 gives
+ * only in-process teammates that flag), so a lead reports `working` (OSC 7501) for as long as
+ * its team lives. While the Claude Code with process id `pid` (config folder `config`) has
+ * teammates in panes (tmux.mjs's state in <home>/data/tmux), each call says "idle" once its own
+ * turn is over (its transcript), else "". The app shows such a lead idle (`atrous.own-turn`).
+ */
+export function ownTurn({ config, home, pid }) {
+  let seen = null, last = null;
+  return async () => {
+    const panes = (await readJson(path.join(home, "data", "tmux", `claude-swarm-${pid}.json`)))?.panes;
+    if (!panes || !Object.keys(panes).length) return "";
+    const info = await readJson(path.join(config, "sessions", `${pid}.json`));
+    if (!UUID.test(info?.sessionId ?? "") || typeof info.cwd !== "string") return "";
+    const file = path.join(config, "projects", info.cwd.replace(/[^A-Za-z0-9]/g, "-"), `${info.sessionId}.jsonl`);
+    const stat = await fs.stat(file).catch(() => null);
+    if (!stat) return "";
+    const key = `${file}\0${stat.size}\0${stat.mtimeMs}`;
+    if (key !== seen) { seen = key; last = await transcriptTurn(file); }
+    return last === "idle" ? "idle" : "";
+  };
+}
+
 async function emitHook() {
   // No prompt, transcript contents, token or raw API error is persisted in the handoff event.
   const file = process.env.ATROUS_ACCOUNT_EVENTS;
@@ -189,7 +320,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
   if (account?.pending || !await valid(account)) account = { tool, id: "default" };
   const failed = new Map(), runId = randomUUID();
   let launchArgs = args, launchCwd = process.cwd(), session = null, generation = 0, stopped = false, pendingNotice = null;
-  let lastRun;
+  let lastRun, peer = null, ownLabel = "";
   const onSignal = signal => { stopped = true; if (lastRun?.child.exitCode === null) lastRun.child.kill(signal); };
   const onInterrupt = () => onSignal("SIGINT"), onTerminate = () => onSignal("SIGTERM");
   process.on("SIGINT", onInterrupt); process.on("SIGTERM", onTerminate);
@@ -235,8 +366,22 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
           reader = new Lines(childEnv.ATROUS_ACCOUNT_EVENTS);
         }
       }
-      const running = start(exe, inputArgs, childEnv, launchCwd);
+      // Not in launchArgs: a handoff resumes with the person's own options, and adds these again.
+      const team = tool === "claude" && interactive
+        ? await teammatePanes({ args: inputArgs, env: childEnv, config: home, cwd: launchCwd, home: path.dirname(accounts) }) : null;
+      // Atrous's skills, for this Claude Code only (never ~/.claude/skills).
+      const plugin = tool === "claude" ? await claudePlugin({ home: path.dirname(accounts), env: childEnv }).catch(() => null) : null;
+      const runArgs = plugin ? ["--plugin-dir", plugin, ...(team?.args ?? inputArgs)] : team?.args ?? inputArgs;
+      const running = start(exe, runArgs, team?.env ?? childEnv, launchCwd);
       lastRun = running;
+      // Claude Code's own name for this session in its cross-session messaging (ListAgents,
+      // SendMessage), from its live registry <config>/sessions/<pid>.json: the terminal's
+      // atrous.peer label, so Atrous and other agents can reach it by that name. Followed
+      // while it runs (/rename changes it); a launcher that isn't the CLI itself has no file.
+      const peerFile = tool === "claude" && running.child.pid ? path.join(home, "sessions", `${running.child.pid}.json`) : null;
+      // An agent team's lead: whether its own turn is over (atrous.own-turn), which Claude Code's
+      // report can't say while it has teammates in panes.
+      const own = team && running.child.pid ? ownTurn({ config: home, home: path.dirname(accounts), pid: running.child.pid }) : null;
       let exited = false, result;
       running.done.then(value => { exited = true; result = value; });
       const currentGeneration = ++generation;
@@ -249,6 +394,14 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
       };
       let quota = null, handoff = null, announced = false;
       while (!exited && !stopped) {
+        if (peerFile) {
+          const name = (await readJson(peerFile))?.name;
+          if (typeof name === "string" && name && name !== peer && !exited) { peer = name; await label("atrous.peer", name); }
+        }
+        if (own) {
+          const now = await own().catch(() => ownLabel);
+          if (now !== ownLabel && !exited) { ownLabel = now; await label("atrous.own-turn", now); }
+        }
         if (reader) {
           const snapshot = await usage();
           const blocked = binding(tool, snapshot?.[`${tool}:${account.id}`]).blocked;
@@ -319,6 +472,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         await sleep(500);
       }
       if (!exited) result = await running.done;
+      if (ownLabel) { ownLabel = ""; await label("atrous.own-turn", ""); }
       if (privateDir) await fs.rm(privateDir, { recursive: true, force: true }).catch(() => {});
       if (!handoff || stopped) {
         if (result?.error) throw result.error;
@@ -333,6 +487,8 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
     process.removeListener("SIGINT", onInterrupt); process.removeListener("SIGTERM", onTerminate);
     await label("atrous-account", "");
     await label("atrous.account.handoff", "");
+    if (peer) await label("atrous.peer", "");
+    if (ownLabel) await label("atrous.own-turn", "");
     // A manual stop never authorizes another launch. Let the CLI's normal signal handling
     // finish; these listeners never affect a different terminal or an existing CLI process.
   }

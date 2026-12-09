@@ -117,12 +117,19 @@ export function speedNeedsRefresh(agent, terminal) {
 /** A Claude Code agent's session folder (~/.claude/projects/<cwd slug>/<sessionId>, where Claude
  *  keeps subagents/), or null when it isn't a local Claude Code agent or can't be linked. */
 export async function claudeSessionDir(agent, terminal) {
+  return (await claudeSession(agent, terminal))?.dir ?? null;
+}
+
+/** That folder, and when the Claude Code process now in it started (startedAt, ms): its subagents
+ *  and in-process teammates live in that process, so one last written before then has ended. */
+export async function claudeSession(agent, terminal) {
   if (!agent || !terminal || String(terminal.address ?? agent.address).includes("/")) return null;
   const app = `${agent.app ?? ""} ${terminal.report?.app ?? ""} ${agent.program?.key ?? ""}`.toLowerCase();
   if (!app.includes("claude")) return null;
   const link = await claudeLink(agent, terminal).catch(() => null);
   const info = link?.info;
-  return info?.sessionId && info.cwd ? `${CLAUDE}/projects/${slug(info.cwd)}/${info.sessionId}` : null;
+  if (!info?.sessionId || !info.cwd) return null;
+  return { dir: `${CLAUDE}/projects/${slug(info.cwd)}/${info.sessionId}`, startedAt: Number(info.startedAt) || 0 };
 }
 
 export function whySpeedNull(address) {

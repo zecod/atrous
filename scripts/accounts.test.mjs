@@ -105,6 +105,13 @@ async function fixture(t, tool, mode = "handoff") {
   const code = await supervise({ tool, args, accounts, env, interactive: true, executor: { command: process.execPath, prefix: [fileURLToPath(new URL("./fixtures/account-agent.mjs", import.meta.url))] }, control });
   const rows = (await fs.readFile(path.join(root, "runs.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
   assert.equal(code, 0);
+  if (tool === "claude") {
+    // Claude Code's messaging name follows the running CLI and is taken off at the end.
+    const peers = labels.filter(l => l?.startsWith("atrous.peer="));
+    assert.equal(peers[0], "atrous.peer=fixture-peer");
+    if (mode === "handoff") assert.equal(peers.includes("atrous.peer=fixture-peer-2"), true);
+    assert.equal(peers.at(-1), "atrous.peer=");
+  } else assert.equal(labels.some(l => l?.startsWith("atrous.peer=")), false);
   if (mode === "handoff") {
     const starts = rows.filter(r => r.type === "start");
     assert.equal(starts.length, 2); assert.equal(keys, 1);

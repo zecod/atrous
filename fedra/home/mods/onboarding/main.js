@@ -6,8 +6,9 @@
 //               the missing ones, and the YOLO switch (programs.json `run` flags; on by default)
 //   3 Accounts  Claude Code / Codex logins (accounts/state.json and the login files, read only);
 //               "Add account" opens Settings > Accounts, whose sign-in flow does the rest
-//   4 Browser   the atrous-browser skill (linked into ~/.claude/skills and ~/.codex/skills by its
-//               install.mjs), Import from Chrome (the Browser panel's own import), Settings > Skills
+//   4 Browser   the atrous-browser skill, for agents inside Atrous only (Claude Code: per launch from
+//               accounts/launch.mjs; Codex: linked into ~/.codex/skills by its install.mjs), Import
+//               from Chrome (the Browser panel's own import), Settings > Skills
 //   5 Look      appearance, themes (app.theme, live), and the sidebar wide or as a rail
 //   6 Project   Open a folder (pickFolder -> a new space on the project start screen), Clone from
 //               Git (the add-project dialog, on its clone form)
@@ -977,13 +978,13 @@ export default class Onboarding extends View {
       ?? (!s ? "Checking…"
         : !s.shipped ? "The atrous-browser skill isn't in this home yet."
         : !present.length ? "Claude Code and Codex aren't set up on this computer yet."
-        : on ? `${names(linked)} can use it.`
+        : on ? `${names(linked)} can use it when they run in Atrous.`
         : linked.length ? `Only ${names(linked)} can use it now.`
         : `Off: ${names(present)} won't see it.`);
     const control = this.skillBusy
       ? svg(I("spinner")).size(13).text_color(t.muted).spin(900)
       : this.toggle(t, "onb-skill", on, (_e, cx) => this.toggleSkill(!on, cx), !s?.shipped || !present.length);
-    return this.row(t, "Link the skill for Claude Code and Codex", status, control, true, this.skillError ? t.blocked : t.dim);
+    return this.row(t, "Give the skill to Claude Code and Codex in Atrous", status, control, true, this.skillError ? t.blocked : t.dim);
   }
 
   browserPage(t) {

@@ -54,8 +54,8 @@ build-app:
     cargo build --locked
 
 test:
-    node --test scripts/accounts.test.mjs
-    bun test scripts/files.test.ts scripts/picker.test.ts scripts/palette.test.ts scripts/agents.test.ts scripts/spaces.test.ts scripts/worktree.test.ts scripts/browser.test.ts scripts/trust.test.ts
+    node --test scripts/accounts.test.mjs scripts/tmux.test.mjs scripts/skills.test.mjs
+    bun test scripts/files.test.ts scripts/picker.test.ts scripts/palette.test.ts scripts/agents.test.ts scripts/spaces.test.ts scripts/worktree.test.ts scripts/browser.test.ts scripts/trust.test.ts scripts/snap.test.ts scripts/subagents.test.ts
     cargo test --locked
 
 # atrous-core's own tests (core/ is its own workspace).

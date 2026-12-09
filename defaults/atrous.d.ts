@@ -55,11 +55,15 @@ export function playSound(sound: string): null;
  * Tabs: tab.new {name?, space?, folder?, argv?, task?} (argv: an agent, task: its first message)
  *   or {name?, space?, mod, props?} (a tab whose only pane is a mod),
  *   tab.close {id?}, tab.rename {id?, name}, tab.move {id, index}, tab.select {index | id},
- *   tab.next, tab.prev.
+ *   tab.next, tab.prev, tab.arrange {layout, cells, tab?} (a split layout, equal shares: "two-columns" | "two-rows" |
+ *   "top-and-two" | "left-and-two" | "three-columns" | "grid" | "left-and-stack" (one left, 1+ stacked right);
+ *   cells in reading order: a pane id of the tab or
+ *   {mod, props} for a new mod pane, told its id as props.pane; every terminal pane needs a cell, mod panes left out close).
  * Panes: pane.split {direction: "right" | "down", pane?}, pane.close {pane?}, pane.zoom {pane?},
  *   pane.focus {pane | terminal}, pane.go {direction}, pane.swap {direction}. Pane menus get target { pane, terminal }.
- * Terminals: terminal.open {argv?, folder?, place?: "tab" | "right" | "down"}, terminal.kill {terminal},
- *   terminal.keep {terminal, place?} (a running one without a pane, e.g. a sub-agent, gets one),
+ * Terminals: terminal.open {argv?, folder?, place?: "tab" | "right" | "down" | "into", pane?}, terminal.kill {terminal},
+ *   terminal.keep {terminal, place?, pane?} (a running one without a pane, e.g. a sub-agent, gets one;
+ *   right/down of pane, default the focused one; "into": in the place of the mod pane `pane`, which closes),
  *   terminal.park {terminal} (its pane goes, it keeps running; the menu's "Send back"),
  *   terminal.peek {terminal} (peek over the tab, with keep-as-tab and close),
  *   terminal.show {terminal?, pane?} (shown in the pane for now, in place of its own), terminal.copy, terminal.paste,

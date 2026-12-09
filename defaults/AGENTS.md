@@ -88,8 +88,9 @@ first frame or during GPU recovery it reports an error instead of a PNG.
 | `programs.json` | how programs show (name, icon, tile), on top of the built-in table | live |
 | `icons/` | the shipped program icons | written by Atrous (put your own elsewhere) |
 | `frame/` | the app's own screens (What's new, the command palette, feedback) | rewritten by Atrous on every start: don't edit, it won't stick |
-| `accounts/` | Fedra's account launchers (`claude`, `codex` `.ps1`/`.sh`, `launch`, `login`, `profile.mjs`, `handoff.mjs`); `state.json` and the account folders are the person's; `usage.json` is a credential-free quota snapshot | launchers rewritten by Atrous on start |
-| `skills/<name>/` | agent skills Atrous ships (`atrous-browser`), linked into `~/.claude/skills` and `~/.codex/skills` by Fedra | rewritten by Atrous on start |
+| `accounts/` | Fedra's account launchers (`claude`, `codex` `.ps1`/`.sh`, `launch`, `login`, `profile.mjs`, `handoff.mjs`, `tmux.mjs`); `state.json` and the account folders are the person's; `usage.json` is a credential-free quota snapshot | launchers rewritten by Atrous on start |
+| `bin/` | `tmux` (Claude Code agent teams' teammates as panes, see Accounts) and `tmux.json` | written by Atrous on start |
+| `skills/<name>/` | agent skills Atrous ships (`atrous-browser`: drive the Browser panel; `atrous-agents`: talk to another agent by its Atrous ID: `SendMessage` to a Claude Code's `atrous.peer` name, else `atc send`/`wait`/`read`), for agents inside Atrous only: a Claude Code the account launchers start gets them as a plugin for that session (`--plugin-dir data/claude-plugin`, never `~/.claude/skills`); Codex, which can't take one per launch, through a link in `~/.codex/skills`, and each skill says it's for Atrous only (shared `<name>.link: false` turns one off for both) | rewritten by Atrous on start |
 | `view.json` | this screen's selected space/tab/pane, zoom, settled tabs, recent spaces and seen attention | written by Atrous |
 | `shared.json`, `data/`, `seen.json`, `installed.json`, `window.json`, `windows.json` | mod state, bookkeeping, where the window was (size, maximized), mods' windows (spots, kept ones) | written by Atrous |
 
@@ -197,7 +198,23 @@ exact session ID. Without an eligible account the conversation stays open. A fai
 is not retried in that run until its known limit resets and a newer quota check succeeds.
 The usage card writes credential-free `accounts/usage.json`; launch-private metadata in
 `data/account-runs/` is removed on exit. `atrous-account` labels track the running account;
-`atrous.account.handoff` is JSON with a `switching`, `waiting` or `resumed` phase.
+`atrous.account.handoff` is JSON with a `switching`, `waiting` or `resumed` phase. A Claude Code
+the launcher started carries `atrous.peer`: its name in Claude Code's cross-session messaging
+(from `<config>/sessions/<pid>.json`, kept current), so another Claude Code reaches it with
+`SendMessage` to that name; `atc send` reaches any agent by its Atrous ID.
+
+Agent teams (`CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS`): a Claude Code these launchers start inside
+Atrous gets `--teammate-mode tmux` and `bin/` first on its PATH, where Atrous keeps a `tmux` of its
+own (`accounts/tmux.mjs`; `bin/tmux.json` says where atrous and atc are). Each teammate then opens
+as a pane of the lead's tab: the lead on the left, teammates stacked on the right
+(`tab.arrange` `left-and-stack`, when the tab holds only them). Teammate terminals carry
+`atrous.lead` (the lead's address), `atrous.teammate` (its name) and `atrous.color` (Claude Code's
+color for it: red, blue, green, yellow, purple, orange, pink, cyan); Fedra's pane header and
+sidebar show them in that color, under their lead. Claude Code counts such teammates as never idle,
+so the lead would report `working` while its team lives: the launcher labels the lead
+`atrous.own-turn=idle` while it has teammates and its own turn is over (its transcript), and Atrous
+shows it idle (docs/labels.md). A `teammateMode` in the person's settings or
+`/config`, or a `--teammate-mode` flag, is left alone (in-process teammates stay in the lead's pane).
 
 ## Layouts: `layouts/<name>.json`
 
@@ -589,6 +606,15 @@ The main ones:
   `tab.select {index | id}`, `tab.next`, `tab.prev`,
   `tab.settle {id?}`, `tab.unsettle {id?}` (index, next and prev
   skip settled tabs).
+- Split layouts: `tab.arrange {layout, cells, tab?}` lays out a tab's panes, every
+  share equal: `two-columns`, `two-rows`, `top-and-two` (one on top, two below),
+  `left-and-two` (one left, two stacked right), `three-columns`, `grid` (2x2),
+  `left-and-stack` (one left, any number stacked right: two cells or more). `cells`
+  has one entry per cell in reading order: a pane id of the tab, or `{mod, props}` for a
+  new mod pane (it gets its id as `props.pane`). Every terminal pane needs a cell; mod
+  panes left out close. `atrous do tab.arrange '{"layout":"two-columns","cells":["p1","p2"]}'`.
+  Fedra fills empty cells with `snap-assist` (pick an agent, a terminal or a new agent for it)
+  and offers the layouts while an agent is dragged and in the pane header's layout button.
 - Panes: `pane.split {direction: "right" | "down", pane?, argv? | mod?, props?}` (a new
   terminal, or a mod pane), `pane.close {pane?}`,
   `pane.zoom {pane?}`, `pane.focus {pane | terminal}`, `pane.go {direction}`, `pane.swap {direction}`.
@@ -600,12 +626,14 @@ The main ones:
   `pane.focus {terminal}` prefers the first visible layout terminal block showing that
   address, then its model pane. Clicking a terminal block focuses it too.
   While a layout terminal block is focused, implicit split/close/zoom/go/swap and
-  `terminal.show` fail, as do `terminal.open`/`terminal.keep` with place right/down.
+  `terminal.show` fail, as do `terminal.open`/`terminal.keep` with place right/down/into and no `pane`.
   They never act on the terminal's source pane. An explicit `pane` still targets that
   model pane; composition edits belong to the mod (edit its layout instead).
-- Terminals: `terminal.open {argv?, folder?, place?, name?}` (`folder` sets the
+- Terminals: `terminal.open {argv?, folder?, place?, name?, pane?}` (`folder` sets the
   starting directory for tabs and right/down splits, with or without `argv`), `terminal.kill {terminal}`,
-  `terminal.keep {terminal, place?}`, `terminal.park {terminal}`,
+  `terminal.keep {terminal, place?, pane?}`, `terminal.park {terminal}`. Their `place` is
+  `tab` (default), `right`/`down` of `pane` (default: the focused one), or `into`: the
+  place of the mod pane `pane` (a layout's empty cell), which closes;
   `terminal.peek {terminal}` (peek over the tab, with keep-as-tab and close),
   `terminal.show {terminal?, pane?}`, `terminal.search` (screen and scrollback;
   find bar state stays with that terminal), `terminal.copy`, `terminal.paste` (copied

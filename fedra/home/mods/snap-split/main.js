@@ -7,7 +7,12 @@
 //   an edge of a pane: beside it, in half its room (from a corner of a pane
 //   that is already half the tab: a quarter); the middle: a new tab here;
 //   the snap bar over the tab bar (as Windows 11 shows one when a window is
-//   dragged to the top): left | right, top / bottom, new tab, beside the focused pane.
+//   dragged to the top): the split layouts (layouts.js: two columns, two rows, one on
+//   top and two below, one left and two right, three columns, a 2x2 grid) and a new
+//   tab. A layout's cell arranges the whole tab that way (tab.arrange, equal shares):
+//   the agent in that cell, the tab's other panes in the rest in order, and each cell
+//   left over gets mods/snap-assist, a picker for what goes there. A layout the tab's
+//   terminals don't fit is dim.
 //   Anywhere else, right-click or Esc: nothing moves.
 // The move is terminal.park (if it has a pane) then terminal.keep beside the
 // pane it was dropped on, then pane.swap for left and top. Only this computer's
@@ -19,13 +24,17 @@
 // and this one never is, so the menu opens it as an overlay instead.)
 //
 // What each drag and move did goes to data/snap-split-trace.log (last 80 lines).
-// Props: { terminal, x, y, t } (the pointer and time when the drag began) or
-// { terminal, place }; overlay.
+// Choose mode (props.choose, from the pane header's layout button): a popup of the same
+// layouts; clicking a cell arranges the pane's tab with that pane there.
+//
+// Props: { terminal, x, y, t } (the pointer and time when the drag began),
+// { terminal, place } or { choose: true, pane }; overlay.
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { props, closeOverlay, run, notify, theme, agents, terminals, panes, focused, spaces, layout, appHome, readTextFile, writeTextFile } from "atrous";
 import { tabArea, paneRects, readTabTree, zoneAt, zoneFor, zoneWords, snapBar, insideRect } from "./geometry.js";
+import { LAYOUTS, cellsFor, cellRect, layoutNamed } from "./layouts.js";
 
 const clean = (s) => (s ?? "").replace(/^[^\p{L}\p{N}]+/u, "").trim();
 const isPath = (s) => /^[~/]|^[A-Za-z]:\\/.test(s) || s.includes("@");
@@ -76,7 +85,7 @@ const tracesWritten = () => Promise.all([...pendingTraces]);
 export default class SnapSplit extends View {
   init(_props, cx) {
     const p = this.input();
-    this.mode = p.place ? "place" : "drag";
+    this.mode = p.choose ? "choose" : p.place ? "place" : "drag";
     this.pt = { x: p.x ?? -1, y: p.y ?? -1 };
     this.k = 1; // window px per mod px (zoom)
     this.size = null; // this overlay: the whole window when dragging
@@ -87,6 +96,7 @@ export default class SnapSplit extends View {
     this.seen = Date.now();
     this.opened = Date.now();
     this.moves = 0;
+    if (this.mode === "choose") return;
     const who = this.who();
     trace(`open ${this.mode} ${who.addr} "${who.name}"${p.place ? ` place=${p.place}` : ""} tab=${this.tab}${who.why ? ` why="${who.why}"` : ""}${p.t ? ` +${this.opened - p.t}ms after threshold` : ""}`);
     if (this.mode === "place") {
@@ -159,7 +169,10 @@ export default class SnapSplit extends View {
     const area = at?.rect ?? null;
     const gap = at?.gap ?? 8;
     const targets = !who.why && area ? this.targets(area, gap, who.own) : [];
-    const bar = targets.length ? snapBar(area) : null;
+    // A layout fits when the tab's terminals and this agent fill no more than its cells.
+    const mine = panes().filter((p) => p.tab === focused()?.tab);
+    const put = who.own && mine.some((p) => p.pane === who.own.pane) ? who.own.pane : "\u0000incoming";
+    const bar = !who.why && area ? snapBar(area, (l) => cellsFor(l, mine, put, 0) !== null) : null;
     const barTarget = targets.find((x) => x.focused) ?? targets[0] ?? null;
     const zone = this.moving?.zone ?? (targets.length ? zoneAt(this.pt, area, targets, gap, bar, barTarget) : null);
     const beside = targets.find((x) => x.pane === zone?.pane)?.title ?? "it";
@@ -227,6 +240,7 @@ export default class SnapSplit extends View {
   // park -> keep beside the target -> swap. Each step waits for the last to
   // land: keep refuses a terminal whose pane change is still in progress.
   async perform(who, z, cx) {
+    if (z.place === "layout") return this.performLayout(who, z, cx);
     const addr = who.addr;
     const t0 = Date.now();
     const term = () => terminals().find((t) => t.address === addr);
@@ -275,6 +289,86 @@ export default class SnapSplit extends View {
     run("pane.focus", { terminal: addr });
     if (z.swap) run("pane.swap", { direction: z.swap });
     trace(`placed ${addr} ${z.side}${z.swap ? ` (keep ${z.place} + swap ${z.swap})` : ` (keep ${z.place})`} +${Date.now() - t0}ms`);
+  }
+
+  // A layout from the bar: the agent into the shown tab first when it's elsewhere (park, then
+  // keep beside the tab's first pane), then the whole tab arranged with it in the chosen cell.
+  async performLayout(who, z, cx) {
+    const addr = who.addr, t0 = Date.now(), l = layoutNamed(z.layout);
+    const tab = focused()?.tab;
+    const term = () => terminals().find((t) => t.address === addr);
+    const until = async (test, ms) => {
+      for (let n = 0; n < ms; n += 50) {
+        if (test()) return true;
+        await cx.sleep(50);
+      }
+      return test();
+    };
+    this.inFlight = { addr, parked: false, keepSent: false };
+    let own = panes().find((p) => p.terminal === addr);
+    if (!own || own.tab !== tab) {
+      const anchor = panes().find((p) => p.tab === tab);
+      if (own) {
+        run("terminal.park", { terminal: addr });
+        this.inFlight.parked = true;
+        const parked = await until(() => !panes().some((p) => p.terminal === addr) && !term()?.labels?.["atrous.tab"] && term()?.keep === false, 3000);
+        trace(`park ${addr}: ${parked ? "done" : "not confirmed"} +${Date.now() - t0}ms`);
+        await cx.sleep(150);
+      }
+      run("terminal.keep", { terminal: addr, place: anchor ? "right" : "tab", pane: anchor?.pane });
+      this.inFlight.keepSent = true;
+      if (!(await until(() => panes().some((p) => p.terminal === addr && p.tab === tab), 2500))) {
+        trace(`keep ${addr} into ${tab}: failed`);
+        notify({ title: `Couldn't place ${who.name}`, body: "It's still running. Click to bring it back as a tab here.", level: "warning",
+          action: { name: "terminal.keep", args: { terminal: addr, place: "tab" } } });
+        return;
+      }
+      own = panes().find((p) => p.terminal === addr);
+    }
+    const cells = cellsFor(l, panes().filter((p) => p.tab === tab), own.pane, z.index);
+    if (!cells) {
+      notify({ title: `${l.label} has no room here`, body: "This tab has more terminals than that layout has cells.", level: "info", timeout: 4000 });
+      return;
+    }
+    run("tab.arrange", { tab, layout: l.name, cells });
+    run("pane.focus", { pane: own.pane });
+    trace(`arranged ${tab} as ${l.name}, ${addr} ${l.words[z.index]} +${Date.now() - t0}ms`);
+  }
+
+  // Choose mode: this pane in cell `index` of the layout, the tab's others in the rest.
+  chooseCell(l, index) {
+    const p = this.input();
+    const tab = panes().find((x) => x.pane === p.pane)?.tab;
+    const cells = tab ? cellsFor(l, panes().filter((x) => x.tab === tab), p.pane, index) : null;
+    if (cells) {
+      run("tab.arrange", { tab, layout: l.name, cells });
+      run("pane.focus", { pane: p.pane });
+    }
+    if (p.overlay) closeOverlay(p.overlay);
+  }
+
+  renderChoose() {
+    const t = theme();
+    const p = this.input();
+    const tab = panes().find((x) => x.pane === p.pane)?.tab;
+    const mine = panes().filter((x) => x.tab === tab);
+    const TW = 88, TH = 56;
+    const tile = (l) => {
+      const ok = Boolean(tab) && cellsFor(l, mine, p.pane, 0) !== null;
+      return div().id(`choose-${l.name}`).relative().w(TW).h(TH).flex_none().rounded(7).bg(t.background).border_1().border_color(t.border)
+        .when(!ok, (el) => el.opacity(0.35).tooltip(`${l.label}: this tab has more terminals than it has cells`))
+        .children(l.cells.map((c, k) => {
+          const r = cellRect({ x: 3, y: 3, w: TW - 8, h: TH - 8 }, c, 3);
+          return div().id(`choose-${l.name}-${k}`).absolute().left(r.x).top(r.y).w(r.w).h(r.h).rounded(4).bg(alpha(t.muted, 0.28))
+            .when(ok, (el) => el.cursor_pointer().hover((s) => s.bg(t.accent))
+              .on_click((_e, cx) => this.chooseCell(l, k)).tooltip(`${l.label}: this pane ${l.words[k]}`));
+        }));
+    };
+    return v_flex().id("snap-choose").size_full().p(10).gap(8).rounded(10).bg(t.popover).border_1().border_color(t.border).shadow_lg()
+      .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+      .child(div().text_size(11.5).text_color(t.dim).truncate().child("Lay out this tab: click where this pane goes"))
+      .child(h_flex().gap(8).children(LAYOUTS.slice(0, 3).map(tile)))
+      .child(h_flex().gap(8).children(LAYOUTS.slice(3).map(tile)));
   }
 
   // Gives the keyboard back to the focused pane (the moved agent after a move),
@@ -336,6 +430,7 @@ export default class SnapSplit extends View {
 
   render() {
     if (this.mode === "place") return this.renderPlace();
+    if (this.mode === "choose") return this.renderChoose();
     const t = theme();
     const { who, area, targets, bar, zone, words } = this.plan();
     const moving = Boolean(this.moving);
@@ -343,14 +438,17 @@ export default class SnapSplit extends View {
     const W = this.size?.width ?? 0, H = this.size?.height ?? 0;
     const caption = Boolean(zone) && zone.rect.w > 150 && zone.rect.h > 90; // the zone names itself
     const onOwn = who.own && targets.length > 0 && area && !zone && insideRect(pt, area);
+    const overDim = bar?.cells.find((c) => c.disabled && insideRect(pt, c.rect));
     const status = who.why
       ? `can't move here: ${who.why}`
       : moving
         ? "Moving…"
         : zone
           ? words
+          : overDim
+            ? "this tab has more terminals than that layout has cells"
           : who.own && !targets.length
-            ? "already here"
+            ? "drop it on a layout above · Esc cancels"
             : onOwn
               ? "that's where it is"
               : "drop it on a terminal or the bar · Esc cancels";
@@ -381,7 +479,7 @@ export default class SnapSplit extends View {
       .when(moving, (el) => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.accent).spin(900)))
       .when(!caption || moving, (el) => el.child(div().flex_none().text_color(who.why ? t.blocked : zone ? t.accent : t.muted).child(status)));
 
-    // The snap bar: three mini layouts; the cell under the pointer fills. Its rects
+    // The snap bar: the layouts and a new tab; the cell under the pointer fills. Its rects
     // are in window px; its children are placed from the bar's own corner.
     const rel = (r) => ({ x: r.x - bar.bar.x, y: r.y - bar.bar.y, w: r.w, h: r.h });
     const snap = bar && !moving
@@ -392,10 +490,10 @@ export default class SnapSplit extends View {
           .border_color(zone?.cell ? t.accent : t.border)
           .shadow_lg()
           .children(bar.tiles.map((r, i) => rectOf(div().id(`snap-tile-${i}`), rel(r)).rounded(6).bg(t.background)))
-          .children(bar.cells.map((c) => rectOf(div().id(`snap-cell-${c.side}`), rel(c.rect))
-            .rounded(5)
-            .bg(zone?.cell === c.side ? t.accent : alpha(t.muted, 0.28))
-            .when(c.side === "tab", (el) => el.flex().items_center().justify_center()
+          .children(bar.cells.map((c) => rectOf(div().id(`snap-cell-${c.key}`), rel(c.rect))
+            .rounded(c.layout ? 3 : 5)
+            .bg(zone?.cell === c.key ? t.accent : alpha(t.muted, c.disabled ? 0.1 : 0.28))
+            .when(c.key === "tab", (el) => el.flex().items_center().justify_center()
               .text_size(18).text_color(zone?.cell === "tab" ? (t.accent_foreground ?? t.background) : t.foreground).child("+"))))
       : null;
 

@@ -3,10 +3,28 @@
 //! how they're split. Plus which pane has focus and agent attention (done vs
 //! seen) with Atrous's rollup. Pure data; the window drives it.
 
-use crate::layout::{Axis, Content, Node};
+use crate::layout::{Axis, Content, Kind, Node, Size};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap};
+
+/// The split layouts `tab.arrange` builds, like Windows' snap layouts: name and how many
+/// cells (reading order: left to right, top to bottom; 0: two or more). Every share is equal.
+pub const ARRANGEMENTS: &[(&str, usize)] = &[
+    ("two-columns", 2),    // [a | b]
+    ("two-rows", 2),       // [a / b]
+    ("top-and-two", 3),    // a on top, [b | c] below
+    ("left-and-two", 3),   // a on the left, [b / c] on the right
+    ("three-columns", 3),  // [a | b | c]
+    ("grid", 4),           // [a | b] over [c | d]
+    ("left-and-stack", 0), // a on the left, [b / c / …] on the right (an agent team: its lead, then its teammates)
+];
+
+/// What fills a cell of `Model::arrange`: a pane already in the tab, or a new block.
+pub enum Cell {
+    Pane(String),
+    New(Node),
+}
 
 /// A named piece of work in a space: its terminals and how they're split.
 #[derive(Clone, Debug)]
@@ -321,6 +339,109 @@ impl Model {
         let tab = self.tab_of_mut(source).unwrap();
         tab.root = root;
         tab.focus(source);
+        true
+    }
+
+    /// Rebuilds a tab's panes as one of `ARRANGEMENTS`, each share equal. `cells` are that
+    /// layout's cells in reading order (left to right, top to bottom): panes of this tab, or
+    /// new blocks. Every terminal pane of the tab needs a cell, so no program is lost; mod panes
+    /// left out close (they hold no program).
+    pub fn arrange(&mut self, tab: &str, layout: &str, cells: Vec<Cell>) -> Result<(), String> {
+        let Some(&(_, count)) = ARRANGEMENTS.iter().find(|(n, _)| *n == layout) else {
+            let names: Vec<&str> = ARRANGEMENTS.iter().map(|(n, _)| *n).collect();
+            return Err(format!("no layout {layout:?}: {}", names.join(", ")));
+        };
+        if count == 0 && cells.len() < 2 {
+            return Err(format!("{layout} needs two cells or more, not {}", cells.len()));
+        }
+        if count != 0 && cells.len() != count {
+            return Err(format!("{layout} has {count} cells, not {}", cells.len()));
+        }
+        let count = cells.len();
+        let machine = self.space_of(tab).and_then(|s| s.machine.clone());
+        let Some(t) = self.tab(tab) else { return Err(format!("no tab {tab:?}")) };
+        let mut placed = std::collections::HashSet::new();
+        let mut nodes = std::collections::VecDeque::with_capacity(count);
+        for cell in cells {
+            let mut node = match cell {
+                Cell::Pane(id) => {
+                    let Some(n) = t.root.find(&id).filter(|n| n.is_pane()) else { return Err(format!("no pane {id:?} in tab {tab:?}")) };
+                    if !placed.insert(id.clone()) {
+                        return Err(format!("pane {id:?} has two cells"));
+                    }
+                    n.clone()
+                }
+                Cell::New(n) => n,
+            };
+            node.size = Some(Size::Weight { weight: 1.0 });
+            nodes.push_back(node);
+        }
+        if let Some(left) = t.root.panes().into_iter().find(|p| p.terminal().is_some() && !placed.contains(&p.id)) {
+            return Err(format!("pane {:?} needs a cell: every terminal of the tab does", left.id));
+        }
+        let ids: Vec<String> = (0..3).map(|_| self.fresh_id_on("s", machine.as_deref())).collect();
+        let group = |id: &str, axis: Axis, children: Vec<Node>| {
+            let mut n = Node::container(id, axis, children);
+            n.size = Some(Size::Weight { weight: 1.0 });
+            n
+        };
+        let mut take = || nodes.pop_front().expect("one node per cell");
+        let (axis, children) = match layout {
+            "two-columns" => (Axis::Row, vec![take(), take()]),
+            "two-rows" => (Axis::Column, vec![take(), take()]),
+            "three-columns" => (Axis::Row, vec![take(), take(), take()]),
+            "top-and-two" => {
+                let top = take();
+                let bottom = vec![take(), take()];
+                (Axis::Column, vec![top, group(&ids[0], Axis::Row, bottom)])
+            }
+            "left-and-two" => {
+                let left = take();
+                let right = vec![take(), take()];
+                (Axis::Row, vec![left, group(&ids[0], Axis::Column, right)])
+            }
+            "left-and-stack" => {
+                let left = take();
+                let mut right: Vec<Node> = (1..count).map(|_| take()).collect();
+                let right = if right.len() == 1 { right.remove(0) } else { group(&ids[0], Axis::Column, right) };
+                (Axis::Row, vec![left, right])
+            }
+            _ => {
+                let top = vec![take(), take()];
+                let bottom = vec![take(), take()];
+                (Axis::Column, vec![group(&ids[0], Axis::Row, top), group(&ids[1], Axis::Row, bottom)])
+            }
+        };
+        let t = self.tab_mut(tab).expect("tab checked above");
+        // A tab's root stays a row with the tab's id; a layout that starts with rows sits in it.
+        t.root.kind = match axis {
+            Axis::Row => Kind::Row { children },
+            Axis::Column => Kind::Row { children: vec![group(&ids[2], Axis::Column, children)] },
+        };
+        let here: Vec<String> = t.root.panes().iter().map(|n| n.id.clone()).collect();
+        t.zoomed = None;
+        t.before.retain(|p| here.contains(p));
+        if !t.focused.as_ref().is_some_and(|f| here.contains(f)) {
+            t.focused = here.first().cloned();
+        }
+        Ok(())
+    }
+
+    /// Puts `block` where the mod pane `target` is (its share of the room) and focuses it;
+    /// the mod closes. False when `target` isn't a mod pane.
+    pub fn replace_mod_pane(&mut self, target: &str, block: Node) -> bool {
+        let new = block.id.clone();
+        let Some(c) = self.tab_of_mut(target) else { return false };
+        let Some(n) = c.root.find_mut(target).filter(|n| matches!(n.content(), Some(Content::Mod { .. }))) else { return false };
+        *n = Node { size: n.size, ..block };
+        if c.zoomed.as_deref() == Some(target) {
+            c.zoomed = None;
+        }
+        c.before.retain(|p| p != target);
+        if c.focused.as_deref() == Some(target) {
+            c.focused = None;
+        }
+        c.focus(&new);
         true
     }
 
@@ -771,6 +892,108 @@ mod tests {
             assert!(!m.move_pane(source, target, None));
             assert_eq!(format!("{:?}", m.spaces), before);
         }
+    }
+
+    fn picker(id: &str) -> Node {
+        Node::block(id, Content::Mod { name: "snap-assist".into(), props: json!({ "pane": id }) })
+    }
+
+    // Each cell's share of the tab, in reading order, as fractions of its width and height.
+    fn shares(n: &Node, w: f32, h: f32, out: &mut Vec<(String, f32, f32)>) {
+        if n.is_pane() {
+            out.push((n.id.clone(), w, h));
+            return;
+        }
+        let kids = n.children();
+        let weight = |c: &Node| match c.size { Some(Size::Weight { weight }) => weight, _ => 1.0 };
+        let total: f32 = kids.iter().map(weight).sum();
+        for c in kids {
+            let f = weight(c) / total;
+            match n.axis() {
+                Some(Axis::Row) => shares(c, w * f, h, out),
+                _ => shares(c, w, h * f, out),
+            }
+        }
+    }
+
+    #[test]
+    fn arranging_a_tab_builds_each_layout_with_equal_shares() {
+        let cases: [(&str, &[(f32, f32)]); 9] = [
+            ("two-columns", &[(0.5, 1.), (0.5, 1.)]),
+            ("two-rows", &[(1., 0.5), (1., 0.5)]),
+            ("top-and-two", &[(1., 0.5), (0.5, 0.5), (0.5, 0.5)]),
+            ("left-and-two", &[(0.5, 1.), (0.5, 0.5), (0.5, 0.5)]),
+            ("three-columns", &[(1. / 3., 1.), (1. / 3., 1.), (1. / 3., 1.)]),
+            ("grid", &[(0.5, 0.5), (0.5, 0.5), (0.5, 0.5), (0.5, 0.5)]),
+            ("left-and-stack", &[(0.5, 1.), (0.5, 1.)]),
+            ("left-and-stack", &[(0.5, 1.), (0.5, 0.5), (0.5, 0.5)]),
+            ("left-and-stack", &[(0.5, 1.), (0.5, 0.25), (0.5, 0.25), (0.5, 0.25), (0.5, 0.25)]),
+        ];
+        for (layout, want) in cases {
+            let mut m = model_with_one();
+            m.split("x1", Axis::Row, "x2", "t2");
+            // x2 first: the cells say where each pane goes, whatever the old order.
+            let mut cells = vec![Cell::Pane("x2".into()), Cell::Pane("x1".into())];
+            for i in 2..want.len() {
+                cells.push(Cell::New(picker(&format!("m{i}"))));
+            }
+            m.focus_pane("x1");
+            m.tab_mut("c1").unwrap().zoomed = Some("x1".into());
+            assert_eq!(m.arrange("c1", layout, cells), Ok(()), "{layout}");
+            let tab = m.tab("c1").unwrap();
+            assert_eq!(tab.root.id, "c1");
+            assert_eq!(tab.root.axis(), Some(Axis::Row));
+            let mut got = Vec::new();
+            shares(&tab.root, 1., 1., &mut got);
+            assert_eq!(got[0].0, "x2", "{layout}");
+            assert_eq!(got[1].0, "x1", "{layout}");
+            for (i, ((_, w, h), (ew, eh))) in got.iter().zip(want.iter()).enumerate() {
+                assert!((w - ew).abs() < 1e-4 && (h - eh).abs() < 1e-4, "{layout} cell {i}: {w}x{h}, not {ew}x{eh}");
+            }
+            assert_eq!(got.len(), want.len());
+            assert_eq!(tab.focused.as_deref(), Some("x1"), "the focused pane stays focused");
+            assert_eq!(tab.zoomed, None);
+            assert_eq!(m.address_of("x1").as_deref(), Some("t1"));
+        }
+    }
+
+    #[test]
+    fn arranging_never_drops_a_terminal_and_refuses_bad_cells() {
+        let mut m = model_with_one();
+        m.split("x1", Axis::Row, "x2", "t2");
+        m.split_with("x2", Axis::Row, picker("m1"));
+        let before = format!("{:?}", m.spaces);
+        let pane = |id: &str| Cell::Pane(id.into());
+        for (layout, cells) in [
+            ("two-columns", vec![pane("x1"), pane("m1")]), // x2 has no cell
+            ("two-columns", vec![pane("x1")]),              // too few cells
+            ("two-columns", vec![pane("x1"), pane("x1")]),  // twice
+            ("two-columns", vec![pane("x1"), pane("nope")]),
+            ("five-columns", vec![pane("x1"), pane("x2")]),
+            ("left-and-stack", vec![pane("x1")]), // a stack needs two cells or more
+        ] {
+            assert!(m.arrange("c1", layout, cells).is_err(), "{layout}");
+            assert_eq!(format!("{:?}", m.spaces), before, "a refused arrangement changes nothing");
+        }
+        assert!(m.arrange("missing", "two-columns", vec![pane("x1"), pane("x2")]).is_err());
+        // A mod pane left out closes; the terminals stay.
+        assert_eq!(m.arrange("c1", "two-columns", vec![pane("x2"), pane("x1")]), Ok(()));
+        let ids: Vec<_> = m.tab("c1").unwrap().root.panes().iter().map(|n| n.id.clone()).collect();
+        assert_eq!(ids, ["x2", "x1"]);
+    }
+
+    #[test]
+    fn a_terminal_takes_an_empty_cells_place_and_share() {
+        let mut m = model_with_one();
+        m.arrange("c1", "three-columns", vec![Cell::Pane("x1".into()), Cell::New(picker("m1")), Cell::New(picker("m2"))]).unwrap();
+        assert!(!m.replace_mod_pane("x1", pane("x9", "t9")), "only a mod pane's place is taken");
+        assert!(m.replace_mod_pane("m1", pane("x2", "t2")));
+        let tab = m.tab("c1").unwrap();
+        let ids: Vec<_> = tab.root.panes().iter().map(|n| n.id.clone()).collect();
+        assert_eq!(ids, ["x1", "x2", "m2"]);
+        assert_eq!(tab.root.find("x2").unwrap().size, Some(Size::Weight { weight: 1.0 }));
+        assert_eq!(tab.focused.as_deref(), Some("x2"));
+        assert_eq!(m.address_of("x2").as_deref(), Some("t2"));
     }
 
     #[test]

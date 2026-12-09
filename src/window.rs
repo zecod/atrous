@@ -296,7 +296,8 @@ struct Term {
 }
 
 enum TerminalChange {
-    Keep { space: String, tab: String, pane: String, name: String, target: Option<String>, axis: Axis },
+    /// `into`: the terminal takes the place of the mod pane `target` (a layout's empty cell).
+    Keep { space: String, tab: String, pane: String, name: String, target: Option<String>, axis: Axis, into: bool },
     Park,
 }
 
@@ -2051,7 +2052,7 @@ impl AppWindow {
             let Some(obj) = t.as_object_mut() else { continue };
             let report = obj.remove("status").unwrap_or(Value::Null);
             let word = report.get("state").cloned().unwrap_or_else(|| if report.is_string() { report.clone() } else { Value::Null });
-            obj.insert("status".into(), word);
+            obj.insert("status".into(), lead_word(word, obj.get("labels")));
             obj.insert("program".into(), program_of(&report, running_argv(obj)));
             obj.insert("report".into(), report);
             // As the panes show it: a spinning title would change every listing.
@@ -2546,6 +2547,59 @@ impl AppWindow {
         Ok(json!({ "pane": new, "terminal": addr }))
     }
 
+    /// A new terminal in the place of a mod pane (a layout's empty cell), with its share of the room.
+    fn open_into(&mut self, pane: Option<String>, argv: Option<Vec<String>>, folder: Option<String>, window: &Window) -> Result<Value, String> {
+        let target = pane.or_else(|| self.model.focused_pane()).ok_or("no pane to open into")?;
+        let (Some(p), Some(c)) = (self.model.space_of(&target), self.model.tab_of(&target)) else { return Err(format!("no pane {target:?}")) };
+        if !c.root.find(&target).is_some_and(|n| matches!(n.content(), Some(Content::Mod { .. }))) {
+            return Err("place \"into\" takes the place of a mod pane (a layout's empty cell)".into());
+        }
+        let (space, ctx) = (p.id.clone(), c.id.clone());
+        // The folder of the tab's terminals (the first one's), else the space's.
+        let near = c.root.panes().iter().find_map(|n| n.terminal()).and_then(|a| self.cwds.get(a).cloned());
+        let cwd = folder.or(near).unwrap_or_else(|| p.folder.clone());
+        let on = self.machine_of(&space);
+        let new = self.model.fresh_id_on("p", on.as_deref());
+        let mut root = self.model.tab(&ctx).expect("target tab").root.clone();
+        if let Some(n) = root.find_mut(&target) {
+            *n = Node { size: n.size, ..Node::block(new.clone(), Content::Terminal { terminal: String::new() }) };
+        }
+        let size = self.model.active_tab().filter(|tab| tab.id == ctx).and_then(|_| self.initial_size(&root, &new, window));
+        let agent = Self::agent_labels(argv.as_deref(), on.as_deref());
+        let addr = self.spawn(argv, agent, cwd, &space, &ctx, on.as_deref(), size, window)?;
+        self.model.replace_mod_pane(&target, model::pane(&new, &addr));
+        Ok(json!({ "pane": new, "terminal": addr }))
+    }
+
+    /// `tab.arrange`: a tab's panes as one of the split layouts (model::ARRANGEMENTS). A cell is a
+    /// pane id of the tab or `{mod, props}`: a new mod pane, told its own id as `props.pane`.
+    fn arrange_tab(&mut self, tab: String, a: &Value) -> Result<Value, String> {
+        let layout = Self::arg(a, "layout").unwrap_or_default().to_owned();
+        let list = a.get("cells").and_then(Value::as_array).ok_or("tab.arrange cells: a pane id or {mod, props} for each cell")?;
+        if self.model.tab(&tab).is_none() {
+            return Err(format!("no tab {tab:?}"));
+        }
+        let machine = self.model.space_of(&tab).and_then(|s| s.machine.clone());
+        let (mut cells, mut made) = (Vec::new(), Vec::new());
+        for cell in list {
+            if let Some(id) = cell.as_str() {
+                cells.push(model::Cell::Pane(id.to_owned()));
+                continue;
+            }
+            let name = cell.get("mod").and_then(Value::as_str).ok_or("a tab.arrange cell is a pane id or {mod, props}")?;
+            if !self.folders.contains_key(name) {
+                return Err(format!("no mod {name:?} in mods/"));
+            }
+            let id = self.model.fresh_id_on("p", machine.as_deref());
+            let mut props = cell.get("props").cloned().filter(Value::is_object).unwrap_or_else(|| json!({}));
+            props["pane"] = json!(id);
+            made.push(id.clone());
+            cells.push(model::Cell::New(Node::block(id, Content::Mod { name: name.to_owned(), props })));
+        }
+        self.model.arrange(&tab, &layout, cells)?;
+        Ok(json!({ "tab": tab, "new": made }))
+    }
+
     /// A mod as a pane beside the target (a viewer next to the shell).
     fn split_mod(&mut self, pane: Option<String>, axis: Axis, name: String, props: Value) -> Result<Value, String> {
         let target = pane.or_else(|| self.model.focused_pane()).ok_or("no pane to split")?;
@@ -2599,20 +2653,25 @@ impl AppWindow {
 
     /// Gives a running terminal without a pane (a sub-agent, say) one in the
     /// shown space and focuses it; already in a pane: focuses that.
-    fn keep_terminal(&mut self, addr: &str, place: &str, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
+    fn keep_terminal(&mut self, addr: &str, place: &str, pane: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Result<Value, String> {
         if let Some(p) = self.model.pane_of(addr) {
             self.model.focus_pane(&p);
             return Ok(json!({ "pane": p }));
         }
         if !self.live.contains_key(addr) { return Err(format!("no running terminal {addr:?}")); }
         if self.changing_terminals.contains(addr) { return Err("This terminal already has a pane change in progress.".into()); }
-        let space = self.model.active_space().map(|p| p.id.clone()).ok_or("no space to keep it in")?;
+        let into = place == "into";
+        let target = matches!(place, "right" | "down" | "into").then(|| pane.or_else(|| self.model.focused_pane())).flatten();
+        if into && !target.as_deref().and_then(|p| self.model.tab_of(p)?.root.find(p)).is_some_and(|n| matches!(n.content(), Some(Content::Mod { .. }))) {
+            return Err("place \"into\" takes the place of a mod pane (a layout's empty cell): give its pane".into());
+        }
+        // Into the target's space (a pane given), else the shown one.
+        let space = target.as_deref().and_then(|p| self.model.space_of(p)).or_else(|| self.model.active_space()).map(|p| p.id.clone()).ok_or("no space to keep it in")?;
         let machine = self.machine_of(&space);
         if addr.split_once('/').map(|(m, _)| m) != machine.as_deref() {
             return Err("A terminal's pane must stay on its own machine.".into());
         }
         self.require_document(machine.as_deref())?;
-        let target = matches!(place, "right" | "down").then(|| self.model.focused_pane()).flatten();
         let ctx = target.as_deref().and_then(|p| self.model.tab_of(p)).map(|t| t.id.clone())
             .unwrap_or_else(|| self.model.fresh_id_on("tb", machine.as_deref()));
         let pane = self.model.fresh_id_on("p", machine.as_deref());
@@ -2621,7 +2680,7 @@ impl AppWindow {
         let (address, place) = (addr.to_owned(), place.to_owned());
         let reply = json!({"pending":true,"terminal":addr,"pane":pane,"tab":ctx});
         self.start_terminal_change(address, TerminalChange::Keep {
-            space, tab: ctx, pane, name, target, axis: if place == "right" { Axis::Row } else { Axis::Column },
+            space, tab: ctx, pane, name, target, axis: if place == "right" { Axis::Row } else { Axis::Column }, into,
         }, window, cx);
         Ok(reply)
     }
@@ -2675,7 +2734,7 @@ impl AppWindow {
             return;
         }
         match change {
-            TerminalChange::Keep { space, tab, pane, name, target, axis } => {
+            TerminalChange::Keep { space, tab, pane, name, target, axis, into } => {
                 if !self.live.contains_key(&address) { return; }
                 if self.model.space(&space).is_none() {
                     if let Err(error) = self.park_terminal(&address, window, cx) {
@@ -2687,7 +2746,10 @@ impl AppWindow {
                     let destination = target.filter(|p| self.model.tab_of(p).is_some_and(|t| t.id == tab))
                         .or_else(|| self.model.tab(&tab).and_then(|t| t.root.panes().first().map(|p| p.id.clone())));
                     if let Some(target) = destination {
-                        self.model.split(&target, axis, &pane, &address);
+                        // Into an empty cell when it's still there, else beside (the cell went meanwhile).
+                        if !(into && self.model.replace_mod_pane(&target, model::pane(&pane, &address))) {
+                            self.model.split(&target, axis, &pane, &address);
+                        }
                     } else {
                         self.model.add_tab(&space, Tab::new(&tab, &name, &pane, &address));
                     }
@@ -2849,8 +2911,8 @@ impl AppWindow {
             if !args.is_object() { args = json!({}); }
             args["machine"] = json!(machine);
         }
-        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "pane.split" | "pane.close" | "pane.swap" | "terminal.keep" | "terminal.park") {
-            let node = ["id", "space", "pane"].into_iter().find_map(|k| Self::arg(&args, k));
+        if matches!(name, "space.new" | "space.close" | "space.rename" | "space.move" | "tab.new" | "tab.close" | "tab.rename" | "tab.move" | "tab.arrange" | "pane.split" | "pane.close" | "pane.swap" | "terminal.keep" | "terminal.park") {
+            let node = ["id", "space", "pane", "tab"].into_iter().find_map(|k| Self::arg(&args, k));
             let target = node.and_then(|id| self.model.space(id).or_else(|| self.model.space_of(id))).or_else(|| self.model.active_space());
             let machine = if name == "space.new" { Self::arg(&args, "machine") }
                 else if name == "terminal.park" { Self::arg(&args, "terminal").and_then(|a| a.split_once('/').map(|(m, _)| m)) }
@@ -2983,6 +3045,11 @@ impl AppWindow {
                 let to = (i as usize).saturating_sub(1).min(p.tabs.len());
                 p.tabs.insert(to, c);
             }
+            "tab.arrange" => {
+                let Some(id) = Self::owned(a, "tab").or(active_ctx) else { return self.fail("no tab to arrange") };
+                let r = self.arrange_tab(id, a);
+                self.answer(r);
+            }
             "tab.settle" | "tab.unsettle" => {
                 let Some(id) = Self::owned(a, "id").or(active_ctx) else { return self.fail("no tab") };
                 let found = if name == "tab.settle" { self.model.settle(&id, model::now_ms()) } else { self.model.tab(&id).is_some() && { self.model.unsettle(&id); true } };
@@ -3086,8 +3153,9 @@ impl AppWindow {
             "terminal.open" => {
                 let argv = Self::argv(a);
                 let r = match Self::arg(a, "place").unwrap_or("tab") {
-                    "right" => self.split(None, Axis::Row, argv, Self::owned(a, "folder"), window),
-                    "down" => self.split(None, Axis::Column, argv, Self::owned(a, "folder"), window),
+                    "right" => self.split(Self::owned(a, "pane"), Axis::Row, argv, Self::owned(a, "folder"), window),
+                    "down" => self.split(Self::owned(a, "pane"), Axis::Column, argv, Self::owned(a, "folder"), window),
+                    "into" => self.open_into(Self::owned(a, "pane"), argv, Self::owned(a, "folder"), window),
                     _ => {
                         let name = Self::owned(a, "name")
                             .or_else(|| argv.as_ref().and_then(|v| v.first()).map(|p| p.rsplit('/').next().unwrap_or(p).to_owned()))
@@ -3098,7 +3166,7 @@ impl AppWindow {
                 self.answer(r);
             }
             "terminal.keep" => {
-                let r = self.keep_terminal(Self::arg(a, "terminal").unwrap_or_default(), Self::arg(a, "place").unwrap_or("tab"), window, cx);
+                let r = self.keep_terminal(Self::arg(a, "terminal").unwrap_or_default(), Self::arg(a, "place").unwrap_or("tab"), Self::owned(a, "pane"), window, cx);
                 self.answer(r);
             }
             "terminal.park" => {
@@ -4601,6 +4669,14 @@ fn busy(rec: &Value) -> bool {
     rec["status"] == "working" || !(program("shell") || program("agent"))
 }
 
+/// A team lead's status word. Claude Code counts teammates in panes of their own as never idle,
+/// so a lead reports `working` while its team lives; its launcher labels it
+/// `atrous.own-turn=idle` while it has such teammates and its own turn is over (docs/labels.md).
+fn lead_word(word: Value, labels: Option<&Value>) -> Value {
+    let idle = labels.and_then(|l| l.get("atrous.own-turn")).and_then(Value::as_str) == Some("idle");
+    if idle && word == "working" { "idle".into() } else { word }
+}
+
 /// Whether to ask a terminal's folder for its repo and branch again: only when
 /// the answer could have changed. It moved, a command or an agent's turn just
 /// ended there (a checkout, a commit), or a repo's fallback is due.
@@ -4646,7 +4722,7 @@ fn needs_model_pane(name: &str, args: &Value) -> bool {
     match name {
         "pane.split" | "pane.close" | "pane.zoom" | "terminal.show" => AppWindow::arg(args, "pane").is_none(),
         "pane.go" | "pane.swap" => true,
-        "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down")),
+        "terminal.open" | "terminal.keep" => matches!(AppWindow::arg(args, "place"), Some("right" | "down" | "into")) && AppWindow::arg(args, "pane").is_none(),
         _ => false,
     }
 }
@@ -4992,6 +5068,18 @@ fn changed_asset_paths(home: &std::path::Path, changed: &[std::path::PathBuf]) -
 mod tests {
     use gpui::{div, point, px, size, Context, IntoElement, Render, TestAppContext, Window};
     use gpui::prelude::*;
+
+    #[test]
+    fn a_team_lead_whose_own_turn_is_over_shows_idle() {
+        use serde_json::json;
+        let idle = json!({"atrous.own-turn": "idle"});
+        // Claude Code says working because of its teammates; its own turn is over.
+        assert_eq!(super::lead_word(json!("working"), Some(&idle)), "idle");
+        // Its own turn is running (the label empty or gone), or it needs the person.
+        assert_eq!(super::lead_word(json!("working"), Some(&json!({"atrous.own-turn": ""}))), "working");
+        assert_eq!(super::lead_word(json!("working"), None), "working");
+        assert_eq!(super::lead_word(json!("blocked"), Some(&idle)), "blocked");
+    }
 
     #[test]
     fn going_back_into_a_split_column_takes_its_top_pane_whatever_the_fractions() {

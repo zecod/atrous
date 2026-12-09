@@ -1,9 +1,13 @@
 // Right-click menu for an agent in the sidebar tree (opened by my-spaces).
 // The point: hand one agent's session to ANOTHER agent so it can talk to it.
+// - Copy message for another agent (first: an ID alone isn't enough): a ready-to-paste note with
+//   the ID, the exact atc commands, and that Claude Code's own messaging can't reach it.
 // - Copy agent ID: the atrous-core address (t11). Any agent can drive it with atc:
-//   `atc send t11 "…"`, `atc wait t11`, `atc read t11`.
+//   `atc send t11 "…"`, `atc wait t11`, `atc read t11` (the atrous-agents skill says so too).
 // - Copy session ID: the Claude Code / Codex session id (claude --resume <id>), when known.
-// - Copy message for another agent: a ready-to-paste note with both and the exact commands.
+// - A Claude Code agent started by Fedra's launcher also has its name in Claude Code's own
+//   cross-session messaging (label atrous.peer, accounts/launch.mjs): another Claude Code
+//   reaches it with SendMessage to that name, delivered between its tool calls.
 // Plus Go to and Pin. Props: { address, title, program, cwd, sessionId, source, pinned, pane, overlay }.
 // Close agent (last, in red): asks in the menu first, then closes its pane (its tab when that's
 // the tab's only pane), or ends it (atc kill) when it has no pane (a sub-agent).
@@ -12,7 +16,7 @@
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { props, closeOverlay, run, theme, notify, openOverlay, panes, focused, spaces, agents, nextCommand } from "atrous"; // smart split: openOverlay..agents
+import { props, closeOverlay, run, theme, notify, openOverlay, panes, focused, spaces, agents, terminals, nextCommand } from "atrous"; // smart split: openOverlay..agents
 
 // smart split: the five places, and a tiny drawing of each (a pane with its new half filled).
 const MOVES = [["left", "Left"], ["right", "Right"], ["top", "Top"], ["bottom", "Bottom"], ["tab", "New tab"]];
@@ -33,14 +37,22 @@ function cantMove(addr) {
 
 const I = (name) => `mods/agent-menu/${name}.svg`;
 
+// Its name in Claude Code's cross-session messaging, when it's a Claude Code Fedra started.
+const peerOf = (addr) => terminals().find((t) => t.address === addr)?.labels?.["atrous.peer"] || null;
+
 function handoff(p) {
   const who = `${p.program ?? "agent"} session "${p.title}"`;
+  const peer = peerOf(p.address);
   const lines = [
     `You can talk to my ${who}. It runs in Atrous, terminal ${p.address}${p.cwd ? `, in ${p.cwd}` : ""}.`,
+    ...(peer ? [
+      `If you are Claude Code: it is your Claude Code session "${peer}". Message it with SendMessage to "${peer}" (ListAgents lists it); it answers you the same way.`,
+      `Otherwise, or if that fails, use the atc command (on the PATH) with its Atrous ID ${p.address}:`,
+    ] : [`${p.address} is an Atrous agent ID, not a Claude Code session name: your own agent messaging can't reach it. Use the atc command (on the PATH):`]),
     `- Send it a message (pastes it and presses Enter):  atc send ${p.address} "<your message>"`,
     `- Wait until it has finished answering:            atc wait ${p.address}`,
     `- Read its answer (screen and recent history):     atc read ${p.address} --lines 150`,
-    `Ask one clear question at a time, wait, then read before sending the next.`,
+    `Ask one clear question at a time, wait, then read before sending the next. Give it your own ID ($ATC_TERMINAL_ID) so it can answer with atc send.`,
   ];
   if (p.sessionId) {
     lines.push(p.source === "codex"
@@ -83,12 +95,14 @@ export default class AgentMenu extends View {
   items() {
     const p = props() ?? {};
     return [
-      { icon: "copy", label: "Copy agent ID", hint: p.address, copy: () => p.address,
-        done: `Copied ${p.address}. Other agents talk to it with atc send / wait / read ${p.address}.` },
-      { icon: "copy", label: "Copy session ID", hint: p.sessionId ? "" : "unknown", enabled: Boolean(p.sessionId),
-        copy: () => p.sessionId, done: "Copied the session id." },
       { icon: "message", label: "Copy message for another agent", hint: "", copy: () => handoff(p),
-        done: "Copied. Paste it to another agent so it can talk to this session.", sep: true },
+        done: "Copied. Paste it to another agent so it can talk to this session." },
+      { icon: "copy", label: "Copy agent ID", hint: p.address, copy: () => p.address,
+        done: `Copied ${p.address}. Other agents talk to it with atc send / wait / read ${p.address} (not Claude Code's own messaging).` },
+      ...(peerOf(p.address) ? [{ icon: "copy", label: "Copy Claude Code name", hint: peerOf(p.address), copy: () => peerOf(p.address),
+        done: `Copied ${peerOf(p.address)}: another Claude Code messages it by this name (SendMessage).` }] : []),
+      { icon: "copy", label: "Copy session ID", hint: p.sessionId ? "" : "unknown", enabled: Boolean(p.sessionId),
+        copy: () => p.sessionId, done: "Copied the session id (for claude --resume; to talk to it, use the agent ID).", sep: true },
       { icon: "focus", label: "Go to agent", hint: "", act: () => run("pane.focus", { pane: p.pane }), enabled: Boolean(p.pane) },
       { icon: p.pinned ? "pin-off" : "pin", label: p.pinned ? "Unpin" : "Pin to the top", hint: "",
         act: () => run("terminal.pin", { terminal: p.address, pinned: !p.pinned }) },

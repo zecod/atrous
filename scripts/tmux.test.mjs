@@ -1,0 +1,257 @@
+// Atrous's `tmux` for Claude Code agent teams (fedra/home/accounts/tmux.mjs): the calls Claude
+// Code 2.1.318–2.1.330's tmux backend makes outside tmux, against a fake Atrous; and when the launcher
+// turns it on.
+import test from "node:test";
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { spawn } from "node:child_process";
+import { shellWords, teammateCommand, respawnLine, tmuxArgs, tmux } from "../fedra/home/accounts/tmux.mjs";
+import { teammatePanes, withPath, claudeTurn, ownTurn } from "../fedra/home/accounts/launch.mjs";
+
+const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), "atrous-tmux-"));
+
+test("shell words: quotes, escapes and operators as sh reads them", () => {
+  assert.deepEqual(shellWords(`cd 'A:\\Dev\\x y' && env A=1 B='' C="q \\"x\\" \\$HOME" D='it'\\''s' 'C:\\a b\\claude.exe' --x %PATH% ^&`),
+    ["cd", "A:\\Dev\\x y", { op: "&&" }, "env", "A=1", "B=", 'C=q "x" $HOME', "D=it's", "C:\\a b\\claude.exe", "--x", "%PATH%", "^&"]);
+  // shell-quote's way for words without spaces: each special character escaped.
+  assert.deepEqual(shellWords(String.raw`C:\\Users\\me\\claude.exe --name a\&b`), ["C:\\Users\\me\\claude.exe", "--name", "a&b"]);
+  assert.throws(() => shellWords("echo 'open"));
+});
+
+test("a teammate's command: its folder, environment and program", () => {
+  const line = `cd '/work/my repo' && env CLAUDECODE=1 CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS=1 CLAUDE_CONFIG_DIR='/home/me/.claude' ANTHROPIC_BASE_URL='' '/opt/claude' --agent-id ux@team --agent-name ux --team-name team --agent-color blue --parent-session-id 1234`;
+  assert.deepEqual(teammateCommand(line), {
+    cwd: "/work/my repo",
+    env: { CLAUDECODE: "1", CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1", CLAUDE_CONFIG_DIR: "/home/me/.claude", ANTHROPIC_BASE_URL: "" },
+    argv: ["/opt/claude", "--agent-id", "ux@team", "--agent-name", "ux", "--team-name", "team", "--agent-color", "blue", "--parent-session-id", "1234"],
+  });
+  // Linux: the cgroup move first.
+  const cg = `sh -c '{ echo $PPID > "$1"/cgroup.procs; } 2>/dev/null' sh '/sys/fs/cgroup/x'; ${line}`;
+  assert.equal(teammateCommand(cg).argv[0], "/opt/claude");
+  assert.throws(() => teammateCommand("a || b"));
+  assert.throws(() => teammateCommand("cd /x"));
+  assert.throws(() => teammateCommand("a; b"));
+});
+
+test("Claude Code 2.1.330's teammate command: `exec env`, inside a shell's -c on Windows", () => {
+  const line = `cd 'A:\\Dev\\x y' && exec env CLAUDECODE=1 ANTHROPIC_CONFIG_DIR='' 'C:\\npm\\claude.exe' --agent-name ux`;
+  assert.deepEqual(teammateCommand(line), {
+    cwd: "A:\\Dev\\x y",
+    env: { CLAUDECODE: "1", ANTHROPIC_CONFIG_DIR: "" },
+    argv: ["C:\\npm\\claude.exe", "--agent-name", "ux"],
+  });
+  assert.equal(respawnLine(["/bin/sh", "-c", line]), line, "the shell's line, its quotes kept");
+  assert.equal(respawnLine(["/usr/bin/zsh", "-c", line]), line);
+  assert.equal(respawnLine([line]), line, "before 2.1.330: the line alone");
+});
+
+test("tmux's command line: server, command, options and the command after --", () => {
+  const a = tmuxArgs(["-L", "claude-swarm-42", "new-session", "-d", "-s", "claude-swarm", "-n", "swarm-view", "-P", "-F", "#{pane_id}", "--", "cat"]);
+  assert.equal(a.server, "claude-swarm-42");
+  assert.equal(a.command, "new-session");
+  assert.deepEqual([...a.flags].sort(), ["-P", "-d"]);
+  assert.equal(a.opts.get("-s"), "claude-swarm");
+  assert.equal(a.opts.get("-F"), "#{pane_id}");
+  assert.deepEqual(a.rest, ["cat"]);
+  assert.equal(tmuxArgs(["-V"]).command, "-V");
+});
+
+// A tab with the lead (t1 in pane p1); pane.split adds terminals; labels and layouts are kept.
+function fakeAtrous() {
+  const tab = { id: "c1", terminals: [{ terminal: "t1", pane: "p1" }, { terminal: "t9", pane: null }] };
+  const calls = [], labels = {};
+  let n = 1;
+  return {
+    calls, labels, tab,
+    ls: () => ({ spaces: [{ tabs: [tab] }] }),
+    status: () => ({ tab: "c1", focused_pane: "p1" }), // the person types to the lead
+    do(name, args) {
+      calls.push([name, args]);
+      if (name === "pane.split") {
+        n++;
+        tab.terminals.push({ terminal: `t${n}`, pane: `p${n}` });
+        return { pane: `p${n}`, terminal: `t${n}` };
+      }
+      if (name === "pane.close") tab.terminals = tab.terminals.filter((x) => x.pane !== args.pane);
+      return {};
+    },
+    label(address, l) { labels[address] = { ...labels[address], ...l }; },
+  };
+}
+
+test("Claude Code's teammates open as panes beside their lead, named and colored", () => {
+  const stateDir = scratch();
+  const atrous = fakeAtrous();
+  const lead = { ATC_TERMINAL_ID: "t1" };
+  const run = (argv, env = lead) => tmux(["-L", "claude-swarm-42", ...argv], { atrous, env, stateDir, now: 1 });
+  assert.deepEqual(tmux(["-V"], { atrous, stateDir }), { code: 0, out: "tmux 3.4 (Atrous)\n" });
+  assert.equal(run(["has-session", "-t", "claude-swarm"]).code, 1);
+  // new-session runs with a narrowed environment: the lead comes from has-session.
+  const first = run(["new-session", "-d", "-s", "claude-swarm", "-n", "swarm-view", "-P", "-F", "#{pane_id}", "--", "cat"], {});
+  assert.deepEqual(first, { code: 0, out: "%t2\n" });
+  assert.equal(run(["has-session", "-t", "claude-swarm"]).code, 0);
+  assert.equal(run(["list-windows", "-t", "claude-swarm", "-F", "#{window_name}"]).out, "swarm-view\n");
+  assert.equal(run(["list-panes", "-t", "claude-swarm:swarm-view", "-F", "#{pane_id}"]).out, "%t2\n");
+  const split = atrous.calls.find(([n]) => n === "pane.split")[1];
+  assert.equal(split.direction, "right");
+  assert.equal(split.pane, "p1", "the first teammate goes right of the lead");
+  assert.equal(split.argv[2], "__hold", "its pane waits for Claude's command");
+  assert.deepEqual(atrous.labels.t2, { "atrous.lead": "t1", "atrous.agent": "claude" });
+
+  assert.equal(run(["select-pane", "-t", "%t2", "-T", "ux"]).code, 0);
+  assert.equal(run(["set-option", "-p", "-t", "%t2", "pane-border-style", "fg=magenta"]).code, 0);
+  assert.equal(atrous.labels.t2["atrous.teammate"], "ux");
+  assert.equal(atrous.labels.t2["atrous.color"], "purple", "Claude Code's own name for the color");
+  assert.equal(run(["set-option", "-p", "-t", "%t2", "remain-on-exit", "failed"]).code, 0);
+  const line = `cd '/w' && env CLAUDECODE=1 '/opt/claude' --agent-name ux`;
+  assert.equal(run(["respawn-pane", "-k", "-t", "%t2", "--", line]).code, 0);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, "run-t2.json"), "utf8")).line, line, "for t2's holder");
+  assert.equal(run(["respawn-pane", "-k", "-t", "%t2", "--", "a || b"]).code, 1, "nothing else runs");
+  // 2.1.330 asks for the pane's shell, then sends the line through /bin/sh -c.
+  assert.equal(run(["show-options", "-Av", "-t", "%t2", "default-shell"]).code, 1, "no shell: Claude picks /bin/sh");
+  const wrapped = `cd 'A:\\w' && exec env CLAUDECODE=1 'C:\\claude.exe' --agent-name ux`;
+  assert.equal(run(["respawn-pane", "-k", "-t", "%t2", "--", "/bin/sh", "-c", wrapped]).code, 0);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(stateDir, "run-t2.json"), "utf8")).line, wrapped, "the line, not the shell");
+
+  // The next ones stack under the last, and the tab becomes lead | teammates.
+  assert.deepEqual(run(["split-window", "-t", "%t2", "-v", "-P", "-F", "#{pane_id}", "--", "cat"]), { code: 0, out: "%t3\n" });
+  assert.deepEqual(run(["split-window", "-t", "%t3", "-h", "-P", "-F", "#{pane_id}", "--", "cat"]), { code: 0, out: "%t4\n" });
+  const splits = atrous.calls.filter(([n]) => n === "pane.split").map(([, a]) => [a.direction, a.pane]);
+  assert.deepEqual(splits, [["right", "p1"], ["down", "p2"], ["down", "p3"]]);
+  const layouts = atrous.calls.filter(([n]) => n === "tab.arrange").map(([, a]) => [a.layout, a.cells.join(" ")]);
+  assert.deepEqual(layouts.at(-1), ["left-and-stack", "p1 p2 p3 p4"]);
+  const focus = atrous.calls.filter(([n]) => n === "pane.focus").map(([, a]) => a.pane);
+  assert.deepEqual(focus, ["p1", "p1", "p1"], "the keyboard stays with the lead after each split");
+  assert.equal(run(["select-layout", "-t", "claude-swarm:swarm-view", "tiled"]).code, 0);
+  assert.equal(run(["list-panes", "-t", "claude-swarm:swarm-view", "-F", "#{pane_id}"]).out, "%t2\n%t3\n%t4\n");
+
+  // A finished teammate's pane closes; the rest close with the session.
+  assert.equal(run(["kill-pane", "-t", "%t3"]).code, 0);
+  assert.deepEqual(atrous.calls.filter(([n]) => n === "pane.close").map(([, a]) => a.pane), ["p3"]);
+  assert.equal(run(["list-panes", "-t", "claude-swarm:swarm-view", "-F", "#{pane_id}"]).out, "%t2\n%t4\n");
+  // One that ended by itself (its pane went with it) is gone by the next split.
+  atrous.tab.terminals = atrous.tab.terminals.filter((x) => x.terminal !== "t4");
+  assert.deepEqual(run(["split-window", "-t", "%t2", "-P", "-F", "#{pane_id}"]), { code: 0, out: "%t5\n" });
+  assert.equal(run(["list-panes", "-t", "claude-swarm:swarm-view", "-F", "#{pane_id}"]).out, "%t2\n%t5\n");
+  assert.equal(run(["kill-session", "-t", "claude-swarm"]).code, 0);
+  assert.equal(run(["has-session", "-t", "claude-swarm"]).code, 1);
+  assert.equal(run(["bogus-command"]).code, 1);
+  fs.rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("commands Claude runs at once keep each other's changes", async () => {
+  const stateDir = scratch();
+  const atrous = fakeAtrous();
+  const run = (argv) => tmux(["-L", "s", ...argv], { atrous, env: { ATC_TERMINAL_ID: "t1" }, stateDir });
+  run(["new-session", "-d", "-s", "cs", "-n", "w"]);
+  for (let i = 0; i < 5; i++) run(["split-window", "-t", "%t2"]);
+  // Six processes name six panes at the same moment.
+  const module = new URL("../fedra/home/accounts/tmux.mjs", import.meta.url).href;
+  const child = (n) => new Promise((resolve) => {
+    const code = `import { tmux } from ${JSON.stringify(module)};
+      const fake = { ls: () => ({}), status: () => ({}), do: () => ({}), label() {} };
+      const r = tmux(["-L", "s", "select-pane", "-t", "%t${n}", "-T", "mate${n}"], { atrous: fake, env: {}, stateDir: ${JSON.stringify(stateDir)} });
+      process.exitCode = r.code;`;
+    spawn(process.execPath, ["--input-type=module", "-e", code], { stdio: "inherit" }).on("exit", resolve);
+  });
+  assert.deepEqual(await Promise.all([2, 3, 4, 5, 6, 7].map(child)), [0, 0, 0, 0, 0, 0]);
+  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "s.json"), "utf8"));
+  assert.deepEqual(Object.values(state.panes).map((p) => p.name).sort(), ["mate2", "mate3", "mate4", "mate5", "mate6", "mate7"]);
+  assert.ok(!fs.existsSync(path.join(stateDir, "s.lock")), "the lock goes with the last command");
+  fs.rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("a tab with other panes keeps its layout; no lead, no panes", () => {
+  const stateDir = scratch();
+  const atrous = fakeAtrous();
+  atrous.tab.terminals.push({ terminal: "t50", pane: "p50" }); // the person's own shell
+  const run = (argv, env = { ATC_TERMINAL_ID: "t1" }) => tmux(["-L", "s", ...argv], { atrous, env, stateDir });
+  assert.equal(run(["new-session", "-d", "-s", "cs", "-n", "w", "-P", "-F", "#{pane_id}"]).code, 0);
+  assert.equal(atrous.calls.filter(([n]) => n === "tab.arrange").length, 0);
+  const lone = tmux(["-L", "other", "new-session", "-d", "-s", "cs", "-n", "w"], { atrous, env: {}, stateDir });
+  assert.equal(lone.code, 1);
+  assert.match(lone.err, /ATC_TERMINAL_ID/);
+  fs.rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("the launcher turns teammate panes on only in Atrous, with tmux there, and no choice made", async () => {
+  const home = scratch(), config = path.join(home, "config"), cwd = path.join(home, "repo");
+  fs.mkdirSync(config); fs.mkdirSync(cwd);
+  const env = { ATC_TERMINAL_ID: "t1", Path: "C:\\Windows", CLAUDE_CONFIG_DIR: config };
+  const ask = (over = {}) => teammatePanes({ args: ["--model", "opus"], env, config, cwd, home, platform: "win32", ...over });
+  assert.equal(await ask(), null, "no tmux in <home>/bin yet");
+  fs.mkdirSync(path.join(home, "bin"));
+  fs.writeFileSync(path.join(home, "bin", "tmux.exe"), "");
+  const on = await ask();
+  assert.deepEqual(on.args, ["--teammate-mode", "tmux", "--model", "opus"]);
+  assert.equal(on.env.Path, `${path.join(home, "bin")};C:\\Windows`, "Windows' Path, whatever its case");
+  assert.equal(on.env.PATH, undefined);
+  assert.equal(on.env.ATROUS_NODE, process.execPath);
+  assert.equal(await ask({ env: { ...env, ATC_TERMINAL_ID: undefined } }), null, "outside Atrous");
+  assert.equal(await ask({ args: ["--teammate-mode", "in-process"] }), null);
+  assert.equal(await ask({ args: ["-p", "hi"] }), null);
+  fs.writeFileSync(path.join(config, ".claude.json"), JSON.stringify({ teammateMode: "in-process" }));
+  assert.equal(await ask(), null, "the person's /config choice");
+  fs.rmSync(path.join(config, ".claude.json"));
+  fs.mkdirSync(path.join(cwd, ".claude"));
+  fs.writeFileSync(path.join(cwd, ".claude", "settings.json"), JSON.stringify({ teammateMode: "auto" }));
+  assert.equal(await ask(), null, "the project's choice");
+  assert.deepEqual(withPath({ PATH: "/usr/bin" }, "/h/bin", "linux"), { PATH: "/h/bin:/usr/bin" });
+  assert.deepEqual(withPath({}, "/h/bin", "linux"), { PATH: "/h/bin" });
+  fs.rmSync(home, { recursive: true, force: true });
+});
+
+// Claude Code 2.1.322 counts a teammate in a pane of its own as never idle, so a lead with one
+// reports `working` until its team ends: its own turn comes from its transcript instead.
+const row = {
+  ask: { type: "user", message: { role: "user", content: "spawn two agents" } },
+  call: { type: "api-request", querySource: "repl_main_thread" },
+  tool: { type: "assistant", message: { role: "assistant", stop_reason: "tool_use", content: [{ type: "tool_use" }] } },
+  result: { type: "user", message: { role: "user", content: [{ type: "tool_result" }] } },
+  reply: { type: "assistant", message: { role: "assistant", stop_reason: "end_turn", content: [{ type: "text", text: "Done." }] } },
+  end: { type: "system", subtype: "stop_hook_summary" },
+  hook: { type: "attachment", attachment: { type: "hook_success" } },
+  peer: { type: "user", isMeta: true, origin: { kind: "peer" }, message: { role: "user", content: "Another Claude session sent a message" } },
+  stopped: { type: "user", message: { role: "user", content: [{ type: "text", text: "[Request interrupted by user for tool use]" }] } },
+};
+
+test("a Claude Code transcript says whether its own turn runs", () => {
+  const { ask, call, tool, result, reply, end, hook, peer, stopped } = row;
+  assert.equal(claudeTurn([]), null);
+  assert.equal(claudeTurn([ask, call]), "working", "a model call in flight");
+  assert.equal(claudeTurn([ask, call, tool, hook]), "working", "a tool running");
+  assert.equal(claudeTurn([ask, call, tool, result, call, reply, hook]), "idle", "the reply ended the turn");
+  assert.equal(claudeTurn([ask, call, reply, hook, end, { type: "last-prompt" }, { type: "ai-title" }]), "idle");
+  // A message from another session (or a teammate) starts a turn of its own.
+  assert.equal(claudeTurn([ask, call, reply, end, { type: "queue-operation" }, call, peer]), "working");
+  assert.equal(claudeTurn([ask, call, tool, stopped]), "idle", "interrupted");
+  assert.equal(claudeTurn([ask, call, { ...reply, isApiErrorMessage: true, message: { ...reply.message, stop_reason: "stop_sequence" } }]), "idle");
+  // Its subagents' records and other model calls (a title) aren't its own turn.
+  assert.equal(claudeTurn([reply, { ...call, isSidechain: true }, { ...tool, agentId: "a1" }, { ...call, querySource: "generate_session_title" }]), "idle");
+  assert.equal(claudeTurn([JSON.stringify(ask), "{broken", JSON.stringify(call)]), "working", "JSON lines, a cut one skipped");
+});
+
+test("a team lead's own turn: idle once it's over, only while it has teammates in panes", async () => {
+  const home = scratch(), config = path.join(home, "config"), pid = 4242, cwd = "A:\\Dev\\x.y";
+  const sessionId = "019a0000-0000-7000-8000-0000000000aa";
+  const transcript = path.join(config, "projects", "A--Dev-x-y", `${sessionId}.jsonl`);
+  fs.mkdirSync(path.dirname(transcript), { recursive: true });
+  fs.mkdirSync(path.join(config, "sessions"));
+  fs.writeFileSync(path.join(config, "sessions", `${pid}.json`), JSON.stringify({ pid, sessionId, cwd, status: "busy" }));
+  const write = (...rows) => fs.writeFileSync(transcript, rows.map(r => JSON.stringify(r)).join("\n") + "\n");
+  const team = panes => { fs.mkdirSync(path.join(home, "data", "tmux"), { recursive: true }); fs.writeFileSync(path.join(home, "data", "tmux", `claude-swarm-${pid}.json`), JSON.stringify({ panes })); };
+  const own = ownTurn({ config, home, pid });
+  write(row.ask, row.call, row.reply, row.end);
+  assert.equal(await own(), "", "no team: Claude Code's own report is right");
+  team({ "%t2": { terminal: "t2", name: "researcher" } });
+  assert.equal(await own(), "idle");
+  write(row.ask, row.call, row.reply, row.end, row.peer, row.call);
+  assert.equal(await own(), "", "a teammate's message started a turn");
+  write(row.ask, row.call, row.reply, row.end, row.peer, row.call, row.reply, row.hook);
+  assert.equal(await own(), "idle");
+  team({});
+  assert.equal(await own(), "", "the team ended");
+  fs.rmSync(home, { recursive: true, force: true });
+});

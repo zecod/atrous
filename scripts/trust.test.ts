@@ -7,7 +7,8 @@ const text = (mod: string) => readFile(new URL(`../fedra/home/mods/${mod}/trust.
 const code = (source: string) => source.slice(source.indexOf("import { core }"));
 
 function load(source: string, core: (args: string[]) => Promise<unknown>) {
-  const body = source.replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
+  // \r?: a Windows checkout (core.autocrlf) has CRLF line ends.
+  const body = source.replace(/^import .*;\r?\n/gm, "").replace(/^export /gm, "");
   return new Function("core", `${body}; return { poll };`)(core);
 }
 

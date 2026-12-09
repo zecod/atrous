@@ -135,12 +135,23 @@ try {
   const selected = (await api(apiPort, "/dom/query", { selector: "#large" })).matches[0];
   await api(apiPort, "/dom/select", { id: selected.nodeId });
   await sleep(500);
+  // Pick: one click picks the element under it, also while another is picked, and the page
+  // scrolling by itself (a field bringing its caret back into view) keeps the pick.
+  await api(apiPort, "/ui-eval", { expr: `document.body.innerHTML = '<div id="a">A</div><div id="b">B</div><textarea id="t"></textarea>'; null` });
+  await api(apiPort, "/inspect", { mode: "pick" });
+  const pick = async (expr) => (await api(apiPort, "/ui-eval", { expr: `(() => { ${expr}; return __atrous.picked()?.id ?? null; })()` })).value;
+  const press = (id) => `document.getElementById("${id}").dispatchEvent(new PointerEvent("pointerdown", { bubbles: true, composed: true, cancelable: true, button: 0 }))`;
+  assert.equal(await pick(press("a")), "a");
+  assert.equal(await pick(press("b")), "b", "a click on another element must pick it at once");
+  assert.equal(await pick(`document.getElementById("t").dispatchEvent(new Event("scroll"))`), "b", "the page scrolling by itself dropped the pick");
+  assert.equal(await pick(press("b")), null, "a click on the picked element puts the buttons away");
+  await api(apiPort, "/inspect", { mode: "off" });
   const status = JSON.parse(await cli(app, ["status"]));
   assert.deepEqual(status.errors ?? [], []);
   await cli(app, ["check", path.join(home, "mods/browser-panel")]);
   const shot = path.join(home, "browser-test.png");
   await cli(app, ["shot", shot]);
-  console.log(JSON.stringify({ firstShownMs, cachedStartMs, resizes: 6, reopens: 3, inspector: true, home, shot, apiPort, hostPort }));
+  console.log(JSON.stringify({ firstShownMs, cachedStartMs, resizes: 6, reopens: 3, inspector: true, pick: true, home, shot, apiPort, hostPort }));
 } finally {
   await api(apiPort, "/shutdown", {}).catch(() => {});
   if (child && child.exitCode === null) {

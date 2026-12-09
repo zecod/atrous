@@ -101,7 +101,7 @@ function cleanPrompt(p) {
 }
 import * as G from "./graph.js";
 import * as SA from "./subagents.js";
-import { claudeSessionDir } from "./session.js";
+import { claudeSession } from "./session.js";
 import * as T from "./trust.js";
 import { agentOrder, noteAgentUse, cachedAgents, loadAgents } from "./agent-order.js"; // shared with my-new-menu, onboarding, start
 
@@ -338,8 +338,8 @@ export default class Flow extends View {
   }
 
   ccOf(a) {
-    const dir = this.subDirs.get(a.address)?.dir;
-    return dir ? SA.shown(dir) : [];
+    const { dir, since } = this.subDirs.get(a.address) ?? {};
+    return dir ? SA.shown(dir, Date.now(), since) : [];
   }
 
   // Claude Code subagents (copied from my-spaces): which session each Claude agent is in, by
@@ -360,10 +360,11 @@ export default class Flow extends View {
           live.add(a.address);
           const known = this.subDirs.get(a.address);
           const claude = `${a.app ?? ""} ${a.program?.key ?? ""}`.toLowerCase().includes("claude");
-          if (typeof test === "string") this.subDirs.set(a.address, { dir: claude ? test : null, pid: term.pid, at: now });
+          if (typeof test === "string") this.subDirs.set(a.address, { dir: claude ? test : null, since: 0, pid: term.pid, at: now });
           else if (!known || known.pid !== term.pid || now - known.at > 30000) {
-            const dir = await claudeSessionDir(a, term).catch(() => null);
-            this.subDirs.set(a.address, { dir, pid: term.pid, at: now });
+            // since: when its Claude Code process started (subagents of an earlier one have ended).
+            const s = await claudeSession(a, term).catch(() => null);
+            this.subDirs.set(a.address, { dir: s?.dir ?? null, since: s?.startedAt ?? 0, pid: term.pid, at: now });
           }
           const dir = this.subDirs.get(a.address)?.dir;
           if (!dir) continue;
@@ -390,9 +391,9 @@ export default class Flow extends View {
   subSignature() {
     const now = Date.now();
     const out = [];
-    for (const [addr, { dir }] of this.subDirs) {
+    for (const [addr, { dir, since }] of this.subDirs) {
       if (!dir) continue;
-      for (const s of SA.shown(dir, now)) out.push([addr, s.id, s.state, SA.activityText(s), s.state === "running" && s.startAt ? Math.floor((now - s.startAt) / 60000) : 0]);
+      for (const s of SA.shown(dir, now, since)) out.push([addr, s.id, s.state, SA.activityText(s), s.state === "running" && s.startAt ? Math.floor((now - s.startAt) / 60000) : 0]);
     }
     return JSON.stringify(out);
   }

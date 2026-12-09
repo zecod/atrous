@@ -3,7 +3,7 @@
 //
 // Reads (never writes): data/migration.json (what the app brought over on its first start),
 // accounts/state.json and each account's login files (only their non-secret fields: plan, email),
-// the atrous-browser skill's links in ~/.claude/skills and ~/.codex/skills.
+// the atrous-browser skill's link in ~/.codex/skills (Claude Code gets it from Atrous's launcher).
 // Writes: programs.json (the YOLO switch: `run` overrides, compare-then-atomic-replace),
 // settings.json (`appearance`, when a theme of the other lightness is picked).
 
@@ -271,9 +271,10 @@ export async function readAccounts() {
 
 // ---- the atrous-browser agent skill ---------------------------------------------------------
 
-// { shipped, install, tools: { claude: { installed, linked }, codex: {...} } }: the skill is
-// linked for a tool when its SKILL.md shows through ~/.<tool>/skills/atrous-browser (as the
-// brand mod checks it at start).
+// { shipped, install, tools: { claude: { installed, linked }, codex: {...} } }: only agents
+// inside Atrous get the skill. Claude Code: Atrous's launcher gives each one it starts the skill
+// for that session (accounts/launch.mjs) unless shared "atrous-browser.link" is false. Codex: it's
+// linked when its SKILL.md shows through ~/.codex/skills/atrous-browser (as the brand mod checks it).
 export async function skillStatus() {
   const skill = `${slash(appHome())}/skills/atrous-browser`;
   const install = `${skill}/install.mjs`;
@@ -282,14 +283,16 @@ export async function skillStatus() {
   const tools = {};
   for (const [k, dir] of [["claude", ".claude"], ["codex", ".codex"]]) {
     const installed = await fs.readdir(`${h}/${dir}`).then(() => true, () => false);
-    const linked = installed && Boolean(await readTextFile(`${h}/${dir}/skills/atrous-browser/SKILL.md`).catch(() => null));
+    const linked = installed && (k === "claude"
+      ? shared("atrous-browser.link") !== false
+      : Boolean(await readTextFile(`${h}/${dir}/skills/atrous-browser/SKILL.md`).catch(() => null)));
     tools[k] = { installed, linked };
   }
   return { shipped, install, tools };
 }
 
-// Links (or unlinks) the skill for both tools with its own install.mjs: a junction / symlink,
-// never a copy, never another skill.
+// Links (or unlinks) the skill for Codex with its own install.mjs (a junction / symlink, never a
+// copy, never another skill); it also clears an older Atrous's Claude Code link.
 export async function linkSkill(install, on) {
   const r = await exec("node", on ? [install] : [install, "--remove"]);
   if (r.code !== 0) throw new Error((r.stderr || r.stdout || "node install.mjs failed").trim().split(/\r?\n/).pop());

@@ -1,6 +1,6 @@
 // Personal copy of the shipped `workspace-chrome` mod (cloned from 0.1.12). Changes: the
 // footer's Settings opens mods/my-settings (Settings plus a "Usage & activity" tab); the brand
-// shows the Atrous logo (atrous.png here); the brand copy links the atrous-browser agent skill.
+// shows the Atrous logo (atrous.png here); the brand copy links Fedra's agent skills.
 import { View, div, image, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, run, props, window, shared, setShared, updates, layout, exec, home, appHome, readTextFile } from "atrous";
@@ -8,26 +8,30 @@ import * as fs from "fs/promises";
 
 const slash = (p) => String(p ?? "").replace(/\\/g, "/").replace(/\/+$/, "");
 
-// The atrous-browser agent skill (skills/atrous-browser in the app home, shipped with Fedra) is a
-// link in ~/.claude/skills and ~/.codex/skills, so Claude Code and Codex find it. Checked once
-// per start by the brand block (always in the Fedra layout): when a tool that's installed lacks
-// the link (or it's broken), the skill's own install.mjs makes it. It touches only the
-// atrous-browser links, never another app's skills.
-async function linkBrowserSkill() {
-  const skill = `${slash(appHome())}/skills/atrous-browser`;
+// The agent skills Fedra ships (skills/<name> in the app home): atrous-browser (drive the
+// Browser panel) and atrous-agents (talk to another agent by its Atrous ID with atc). Only agents
+// running inside Atrous get them. Claude Code: Atrous's account launcher gives each one it starts
+// the skills as a plugin for that session (accounts/launch.mjs, --plugin-dir), nothing in
+// ~/.claude/skills. Codex can't take a skill for one launch: a link in ~/.codex/skills, and the
+// skill says it's for Codex inside Atrous only. Checked once per start by the brand block (always
+// in the Fedra layout): when Codex lacks the link (or it's broken), or an older Atrous's link is
+// still in ~/.claude/skills, that skill's own install.mjs sets it right. It touches only these
+// skills' links, never another app's skills. Each can be switched off with shared
+// "<name>.link": false (the onboarding's Browser step does it for atrous-browser); the launcher
+// leaves a switched-off one out too.
+const SKILLS = ["atrous-browser", "atrous-agents"];
+async function linkSkill(name) {
+  const skill = `${slash(appHome())}/skills/${name}`;
   if (!(await readTextFile(`${skill}/install.mjs`).catch(() => null))) return; // not shipped here
   const h = slash(home());
   // A scratch or test home (ATROUS_HOME elsewhere) never takes over the person's agent skills.
   if (slash(appHome()).toLowerCase() !== `${h}/.config/atrous`.toLowerCase()) return;
+  const shows = (dir) => readTextFile(`${h}/${dir}/skills/${name}/SKILL.md`).then(Boolean, () => false);
+  const codex = await fs.readdir(`${h}/.codex`).then(() => true, () => false);
   // Switched off in the onboarding (or Settings): stays off.
-  if (shared("atrous-browser.link") === false) return;
-  for (const dir of [".claude", ".codex"]) {
-    const installed = await fs.readdir(`${h}/${dir}`).then(() => true, () => false);
-    if (!installed) continue;
-    if (await readTextFile(`${h}/${dir}/skills/atrous-browser/SKILL.md`).catch(() => null)) continue;
-    await exec("node", [`${skill}/install.mjs`]).catch(() => null);
-    return; // install.mjs links every tool at once
-  }
+  const want = shared(`${name}.link`) !== false;
+  const due = (await shows(".claude")) || (want && codex && !(await shows(".codex")));
+  if (due) await exec("node", want ? [`${skill}/install.mjs`] : [`${skill}/install.mjs`, "--remove"]).catch(() => null);
 }
 
 function find(node, id) {
@@ -53,7 +57,7 @@ function toggleSidebar() {
 
 export default class WorkspaceChrome extends View {
   init(_props, cx) {
-    if (!props()?.footer) cx.spawn(async () => { await linkBrowserSkill().catch(() => null); });
+    if (!props()?.footer) cx.spawn(async () => { for (const name of SKILLS) await linkSkill(name).catch(() => null); });
   }
   button(id, label, action) {
     const t = theme();

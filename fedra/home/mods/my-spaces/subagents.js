@@ -24,6 +24,10 @@ const dirs = new Map(); // session dir -> { subs: Map(id -> sub), listed: 0 }
 // sub: { id, description, type, background, file, size, birthMs, lastAt, state, activity, result }
 
 export const norm = (p) => String(p ?? "").replace(/\\/g, "/").toLowerCase();
+
+// Claude Code's teammate colors (its tmux backend's names) as colors that read on light and dark.
+const TEAM_COLORS = { red: "#e5534b", blue: "#4c8dff", green: "#3fb950", yellow: "#d4a72c", purple: "#a371f7", orange: "#f0883e", pink: "#e86fae", cyan: "#39c5cf" };
+export const teamColor = (name) => TEAM_COLORS[String(name ?? "").toLowerCase()] ?? null;
 const base = (p) => String(p ?? "").replace(/\\/g, "/").split("/").filter(Boolean).pop() ?? "";
 
 /** Reads the folder's list of subagents (cheap) and adds new ones. Returns the new ones' files. */
@@ -43,6 +47,12 @@ export async function list(dir) {
       id: m[1], file, size: undefined, birthMs: null, lastAt: 0, state: "unknown", activity: null, result: null,
       description: String(meta.description ?? "").trim() || "Subagent", type: meta.agentType ?? null,
       background: meta.requestShape === "background",
+      // An agent-team teammate (CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS) runs in the lead's process:
+      // its name (@ux) and the color Claude Code gave it (red, blue, green, yellow, purple,
+      // orange, pink, cyan).
+      teammate: meta.taskKind === "in_process_teammate" || Boolean(meta.teamName),
+      name: typeof meta.name === "string" ? meta.name : null,
+      color: typeof meta.color === "string" ? meta.color : null,
     });
     fresh.push(file);
   }
@@ -76,18 +86,20 @@ export async function refresh(dir, files = null) {
   return signature(dir) !== before;
 }
 
-/** The subagents to show under this session's agent, oldest first. */
-export function shown(dir, now = Date.now()) {
+/** The subagents to show under this session's agent, oldest first. `since`: when the Claude Code
+ *  process now in the session started. They run inside it, so one last written before then
+ *  belonged to a process that ended (the session was resumed): it isn't running. */
+export function shown(dir, now = Date.now(), since = 0) {
   const e = dirs.get(dir);
   if (!e) return [];
   return [...e.subs.values()]
-    .map((s) => (s.state === "running" && now - s.lastAt > STALE_MS ? { ...s, state: "stopped" } : s))
+    .map((s) => (s.state === "running" && (now - s.lastAt > STALE_MS || s.lastAt < since) ? { ...s, state: "stopped" } : s))
     .filter((s) => s.state === "running")
     .sort((a, b) => (a.birthMs ?? 0) - (b.birthMs ?? 0));
 }
 
-export function runningCount(dir, now = Date.now()) {
-  return shown(dir, now).filter((s) => s.state === "running").length;
+export function runningCount(dir, now = Date.now(), since = 0) {
+  return shown(dir, now, since).filter((s) => s.state === "running").length;
 }
 
 export function hasRunning(dir) {

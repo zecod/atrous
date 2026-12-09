@@ -295,6 +295,8 @@ export default class Browser extends View {
   onHost(hs, cx) {
     const prev = this.host;
     this.host = hs;
+    // A new host starts by deleting the old one's stills: the one drawn is gone.
+    if (prev?.pid && hs.pid !== prev.pid) { this.stillShown = null; this.stillWanted = null; }
     if (hs.shown && !prev?.shown) {
       // the page window is back: the still stays under it a moment longer, until it's surely on screen
       this.hostShownAt = Date.now();
@@ -595,7 +597,14 @@ export default class Browser extends View {
     this.handle.focus(); // leave the address bar, as a browser does
     if (!this.connected) { this.pendingUrl = url; this.wake(cx); return; }
     this.call("/navigate", { url }, cx);
-    if (this.isNative()) cx.spawn(async () => { try { await fetch(`${HOST}/focus`, post({ page: true })); } catch {} });
+    this.focusPage(cx);
+  }
+
+  // Natively: the keyboard into the page (its window comes to the front).
+  focusPage(cx) {
+    if (!this.isNative()) return false;
+    cx.spawn(async () => { try { await fetch(`${HOST}/focus`, post({ page: true })); } catch {} });
+    return true;
   }
 
   syncUrl() {
@@ -990,8 +999,13 @@ export default class Browser extends View {
       // (frozen, an overlay): the host hides the view only once Atrous's frame shows it there.
       // (Drawing it only after the view hid left ~80 ms of bare page area: the annotate flicker.)
       const away = !this.host?.shown || this.host?.frozen || this.host?.overlayBlock || Date.now() - (this.hostShownAt ?? 0) < 180;
-      if (away && this.stillShown && this.area) {
-        view = view.child(image(this.stillShown.path).id("bp-still").absolute().top(0).left(0).w(this.area.width).h(this.area.height));
+      if (away && this.stillShown && this.area && this.connected) {
+        // At the size it was taken (the host's pixels at the display's scale), never stretched to
+        // the area: when the area changed since (the tab strip leaving while the browser restarts,
+        // the drawer opening), the still is cropped or leaves a margin instead of looking squashed.
+        const s = Number(this.host?.scale) || this.os || 1, st = this.stillShown;
+        const w = st.w > 0 ? st.w / s : this.area.width, h = st.h > 0 ? st.h / s : this.area.height;
+        view = view.child(image(st.path).id("bp-still").absolute().top(0).left(0).w(w).h(h));
       }
     } else if (this.connected && fit && this.frames.length) {
       // Oldest first, newest on top, each at its own size (a frame from before a resize isn't
@@ -1152,29 +1166,28 @@ export default class Browser extends View {
         : item("bp-menu-stop", "power", "Stop browser", (_e, cx) => { this.menu = false; this.stopBrowser(cx); }));
   }
 
+  // A compact card over the page (which waits as a still under it): at most ~420 px wide, one
+  // line per item (the full detail on hover), the buttons always in view under the list.
   importCard(t) {
     const imp = this.imp;
-    const button = (id, label, primary, action) => h_flex().id(id).h(30).px(13).items_center().rounded(8).border_1()
+    const button = (id, label, primary, action) => h_flex().id(id).h(28).px(12).flex_none().items_center().rounded(7).border_1()
       .border_color(primary ? t.solid : t.input).bg(primary ? t.solid : t.raised).text_color(primary ? t.solid_foreground : t.foreground)
-      .text_size(12.5).font_medium().cursor_pointer().hover((s) => s.opacity(0.88))
+      .text_size(12).font_medium().cursor_pointer().hover((s) => s.opacity(0.88))
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation()).on_click(action).child(label);
     const close = (_e, cx) => { this.imp = null; cx.notify(); };
-    let body;
+    let body, buttons = [];
     if (imp.phase === "confirm") {
-      body = v_flex().gap(10)
-        .child(div().text_color(t.muted).line_height("19px").child("Copies your bookmarks, history, saved passwords, autofill, settings and site icons from your Chrome profile into this browser. Your own Chrome isn't changed. This browser closes for the copy and opens again."))
-        .child(div().text_color(t.dim).text_size(12).line_height("18px").child("Site logins (cookies) can only be copied while Chrome is closed, and recent Chrome seals most of them to its own profile, so you may still need to sign in once here. This browser remembers it."))
-        .child(h_flex().pt(6).gap(8).justify_end()
-          .child(button("bp-imp-cancel", "Cancel", false, close))
-          .child(button("bp-imp-go", "Import", true, (_e, cx) => this.startImport(cx))));
+      body = v_flex().gap(8)
+        .child(div().text_color(t.muted).line_height("18px").child("Copies bookmarks, history, saved passwords, autofill, settings and site icons from your Chrome profile. Chrome isn't changed; this browser restarts for the copy."))
+        .child(div().text_color(t.dim).text_size(11.5).line_height("17px").child("Logins (cookies) only come over while Chrome is closed, and Chrome seals most of them to itself: you may need to sign in once here."));
+      buttons = [button("bp-imp-cancel", "Cancel", false, close), button("bp-imp-go", "Import", true, (_e, cx) => this.startImport(cx))];
     } else if (imp.phase === "running") {
       body = h_flex().gap(9).items_center().text_color(t.muted)
-        .child(svg(I("spinner")).size(15).flex_none().text_color(t.working).spin(900))
-        .child(div().flex_1().child(imp.step));
+        .child(svg(I("spinner")).size(14).flex_none().text_color(t.working).spin(900))
+        .child(div().flex_1().min_w(0).child(imp.step));
     } else if (imp.phase === "error") {
-      body = v_flex().gap(10)
-        .child(div().text_color(t.blocked).line_height("19px").child(imp.message))
-        .child(h_flex().gap(8).justify_end().child(button("bp-imp-done", "Close", true, close)));
+      body = div().text_color(t.blocked).line_height("18px").child(imp.message);
+      buttons = [button("bp-imp-done", "Close", true, close)];
     } else {
       const items = imp.report?.items ?? [];
       const fmt = (n) => Number(n ?? 0).toLocaleString("en-US");
@@ -1189,35 +1202,40 @@ export default class Browser extends View {
         if (i.autofill !== undefined) return `${fmt(i.autofill)} entries`;
         return "copied";
       };
+      const done = items.filter((i) => i.status === "imported").length;
       const locked = items.some((i) => i.locked);
       const b = imp.before, a = imp.after;
-      body = v_flex().gap(8)
-        .child(div().text_color(t.muted).child(`From your Chrome profile "${imp.report?.profile?.name ?? "Default"}"`))
-        .child(v_flex().gap(5).children(items.map((i, k) => h_flex().id(`bp-imp-${k}`).gap(8).items_start()
-          .child(div().w(14).flex_none().text_color(i.status === "imported" ? t.ansi2 : t.dim).child(i.status === "imported" ? "✓" : "–"))
-          .child(v_flex().flex_1().min_w(0)
-            .child(div().text_color(i.status === "imported" ? t.foreground : t.muted).child(i.name))
-            .child(div().text_size(11.5).text_color(t.dim).child(detail(i)))))))
-        .when(Boolean(a), (el) => el.child(div().pt(4).text_size(12).text_color(t.muted)
+      const row = (i, k) => {
+        const ok = i.status === "imported", text = detail(i);
+        return h_flex().id(`bp-imp-${k}`).h(22).gap(8).items_center().tooltip(`${i.name}: ${text}`)
+          .child(div().w(12).flex_none().text_color(ok ? t.ansi2 : t.dim).child(ok ? "✓" : "–"))
+          .child(div().flex_none().text_color(ok ? t.foreground : t.muted).child(i.name))
+          .child(div().flex_1().min_w(0).truncate().text_right().text_size(11.5).text_color(i.locked ? t.blocked : t.dim).child(text));
+      };
+      body = v_flex().gap(6)
+        .child(div().text_color(t.muted).child(`${done} of ${items.length} copied from your Chrome profile "${imp.report?.profile?.name ?? "Default"}"`))
+        .child(v_flex().children(items.map(row)))
+        .when(Boolean(a), (el) => el.child(div().pt(2).text_size(11.5).text_color(t.dim).line_height("17px")
           .child(`This browser now reads ${fmt(a.readable)} cookies on ${fmt(a.sites)} sites${b ? ` (before: ${fmt(b.readable)} on ${fmt(b.sites)})` : ""}.`)))
-        .when(locked, (el) => el.child(div().text_size(12).text_color(t.blocked).child("Close Chrome and import again to bring your logins.")))
-        .child(h_flex().pt(6).gap(8).justify_end()
-          .when(locked, (el) => el.child(button("bp-imp-again", "Import again", false, (_e, cx) => this.startImport(cx))))
-          .child(button("bp-imp-done", "Done", true, close)));
+        .when(locked, (el) => el.child(div().text_size(11.5).text_color(t.blocked).line_height("17px").child("Close Chrome and import again to bring your logins.")));
+      buttons = [locked ? button("bp-imp-again", "Import again", false, (_e, cx) => this.startImport(cx)) : null, button("bp-imp-done", "Done", true, close)].filter(Boolean);
     }
-    // Absolute box outside, scroll area inside (see pagesList).
-    const room = Math.max(160, Math.min(600, (this.area?.height ?? 500) - 20));
-    return div().id("bp-import-box").absolute().top((this.connected ? TABS_H : 0) + BAR_H + 10).left(10).right(10).rounded(10).border_1().border_color(t.border)
-      .bg(t.popover).shadow_lg().overflow_hidden()
+    // Absolute box outside, scroll area inside (overflow_y_scrollbar wraps its element).
+    const panelW = this.rootW || 440;
+    const W = Math.max(220, Math.min(420, panelW - 20));
+    const top = (this.connected ? TABS_H : 0) + BAR_H + 10;
+    const room = Math.max(90, Math.min(360, (this.area?.height ?? 500) - 120));
+    return v_flex().id("bp-import-box").absolute().top(top).left(Math.max(10, (panelW - W) / 2)).w(W).rounded(10).border_1().border_color(t.border)
+      .bg(t.popover).shadow_lg().overflow_hidden().text_size(12.5)
       .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
       .on_scroll_wheel((_e, cx) => cx.stop_propagation())
-      .child(v_flex().id("bp-import").max_h(room).overflow_y_scrollbar().p(16).gap(12).text_size(12.5)
-        .child(h_flex().items_center().gap(8)
-          .child(svg(I("import")).size(16).text_color(t.muted))
-          .child(div().flex_1().font_semibold().text_size(14).child("Import from Chrome"))
-          .when(imp.phase !== "running", (el) => el.child(div().id("bp-imp-x").size(22).flex().items_center().justify_center().rounded(6)
-            .text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(close).child(svg(I("x")).size(12)))))
-        .child(body));
+      .child(h_flex().px(14).pt(12).pb(8).items_center().gap(8)
+        .child(svg(I("import")).size(15).flex_none().text_color(t.muted))
+        .child(div().flex_1().min_w(0).font_semibold().text_size(13.5).child("Import from Chrome"))
+        .when(imp.phase !== "running", (el) => el.child(div().id("bp-imp-x").size(22).flex_none().flex().items_center().justify_center().rounded(6)
+          .text_color(t.dim).cursor_pointer().hover((s) => s.bg(t.hover)).on_click(close).child(svg(I("x")).size(12)))))
+      .child(v_flex().id("bp-import").max_h(room).overflow_y_scrollbar().px(14).pb(buttons.length ? 4 : 14).child(body))
+      .when(buttons.length > 0, (el) => el.child(h_flex().px(14).pt(8).pb(12).gap(8).justify_end().children(buttons)));
   }
 }
 

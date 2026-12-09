@@ -1,9 +1,13 @@
 ---
 name: atrous-browser
-description: Inspect and drive the Browser panel inside Atrous (the same browser the person sees): open pages, read the console, list and inspect network requests with their bodies, intercept and rewrite requests or responses (headers, body, status), replay edited requests, read and edit the live page HTML, cookies, localStorage, sessionStorage and IndexedDB, take screenshots and run JS in the page. Use it when a task involves a web page or web app open in Atrous's Browser panel, debugging API calls, or testing a site by changing its traffic, DOM or storage.
+description: Only for an agent running inside the Atrous app (its terminal has ATC_TERMINAL_ID set); never for the person's own Chrome, Safari or any browser outside Atrous, and never from another terminal (Ghostty, iTerm, VS Code). Inspects and drives Atrous's Browser panel (the browser the person sees beside the terminals) to open pages, read the console, list and inspect network requests with their bodies, intercept and rewrite requests or responses (headers, body, status), replay edited requests, read and edit the live page HTML, cookies, localStorage, sessionStorage and IndexedDB, take screenshots and run JS in the page. Use it, inside Atrous, when a task involves a web page or web app in that Browser panel, debugging API calls, or testing a site by changing its traffic, DOM or storage.
 ---
 
 # Atrous Browser panel
+
+**Inside Atrous only.** If `$ATC_TERMINAL_ID` (PowerShell: `$env:ATC_TERMINAL_ID`) is empty, you
+aren't running in Atrous: don't use this skill. Do the task with the person's own browser and
+tools instead (their Chrome, a Chrome DevTools or Playwright tool), as if this skill didn't exist.
 
 Atrous's Browser panel is a real Chromium browser shown beside the terminals. The person sees
 every page you open and every change you make there, live. Drive it with the `bp` command:

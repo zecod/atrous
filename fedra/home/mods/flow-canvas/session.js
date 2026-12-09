@@ -28,11 +28,18 @@ async function readJson(path) {
 
 /** A Claude Code agent's session folder (where Claude keeps subagents/), or null. */
 export async function claudeSessionDir(agent, terminal) {
+  return (await claudeSession(agent, terminal))?.dir ?? null;
+}
+
+/** That folder, and when the Claude Code process now in it started (startedAt, ms): its subagents
+ *  live in that process, so one last written before then has ended (as my-spaces/speed.js). */
+export async function claudeSession(agent, terminal) {
   if (!agent || !terminal || String(terminal.address ?? agent.address).includes("/")) return null;
   const app = `${agent.app ?? ""} ${terminal.report?.app ?? ""} ${agent.program?.key ?? ""}`.toLowerCase();
   if (!app.includes("claude")) return null;
   const info = await claudeLink(terminal).catch(() => null);
-  return info?.sessionId && info.cwd ? `${CLAUDE}/projects/${slug(info.cwd)}/${info.sessionId}` : null;
+  if (!info?.sessionId || !info.cwd) return null;
+  return { dir: `${CLAUDE}/projects/${slug(info.cwd)}/${info.sessionId}`, startedAt: Number(info.startedAt) || 0 };
 }
 
 async function claudeLink(terminal) {

@@ -33,6 +33,7 @@ mod sprites;
 mod telemetry;
 mod feedback;
 mod terminal;
+mod tmux_shim;
 mod update;
 mod update_notes;
 mod vt;
@@ -88,6 +89,10 @@ fn main() {
     #[cfg(windows)]
     if args.len() > 1 {
         attach_console();
+    }
+    // `<home>/bin/tmux.exe`: Claude Code asking for a teammate's pane (tmux_shim).
+    if tmux_shim::called_as_tmux() {
+        std::process::exit(tmux_shim::run(&args[1..]));
     }
     // `atrous check <mod>` / `atrous types <mod>`: gpui-shell's own checker, with Atrous's module installed.
     if matches!(args.get(1).map(String::as_str), Some("check" | "types")) {
@@ -164,6 +169,7 @@ fn main() {
     if let Err(e) = mods::write_workspace() {
         eprintln!("atrous: cannot write {}: {e}", mods::app_dir().display());
     }
+    tmux_shim::install();
 
     gpui_platform::application()
         .with_assets(gpui_shell::AppAssets::new(mods::app_dir()))

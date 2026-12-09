@@ -351,10 +351,14 @@
       m.style.left = Math.round(r.left - 9) + "px"; m.style.top = Math.round(r.top - 9) + "px";
     }
   }
-  addEventListener("scroll", (e) => {
-    if (mode === "pick" && selEl) { selEl = null; render(); } // scrolling dismisses the pick buttons
-    place();
-  }, { capture: true, passive: true });
+  // The pick buttons follow their element through scrolling. Only the person scrolling (wheel,
+  // touch) puts them away: a scroll the page makes by itself (a field scrolling its caret back
+  // into view as focus returns to the page, a carousel, content loading) must not, or the first
+  // click after the page window comes to the front never seems to pick anything.
+  addEventListener("scroll", () => place(), { capture: true, passive: true });
+  const scrolledByPerson = (e) => { if (mode === "pick" && selEl && !ownEvent(e)) { selEl = null; render(); } };
+  addEventListener("wheel", scrolledByPerson, { capture: true, passive: true });
+  addEventListener("touchmove", scrolledByPerson, { capture: true, passive: true });
   addEventListener("resize", () => { render(); }, { passive: true });
   setInterval(() => { if (host && (marks.size || selEl || editor)) placeNow(); }, 500); // layout shifts nothing reported
 
@@ -398,8 +402,9 @@
     if (e.button !== 0) return;
     const t = pageTarget(e);
     if (mode === "pick") {
-      if (selEl) { selEl = null; render(true); return; } // a click elsewhere dismisses the buttons
-      if (!t) return;
+      // One click picks the element under it, also while another is picked; clicking the picked
+      // element again puts the buttons away.
+      if (!t || t === selEl) { if (selEl) { selEl = null; render(true); } return; }
       selEl = t; hoverEl = null;
       render(true);
       send({ type: "pick", mode });

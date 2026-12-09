@@ -4,6 +4,7 @@
 
 import { readTextFile, home } from "atrous";
 import * as fs from "fs/promises";
+import { LAYOUTS, cellRect, layoutNamed } from "./layouts.js";
 
 const pad = (p) => (Array.isArray(p) ? [p[0] ?? 0, p[1] ?? p[0] ?? 0] : [p ?? 0, p ?? 0]);
 const clamp = (v, lo, hi) => Math.min(hi ?? Infinity, Math.max(lo ?? -Infinity, v));
@@ -108,23 +109,36 @@ export async function readTabTree(tab) {
 
 // Windows 11's snap bar: during a drag it hangs over the top of the tab (where the
 // tab bar is), so a drag toward the top, or onto the tab bar, has somewhere to land.
-// Its tiles: [left | right], [top / bottom], [new tab]. Returns the bar and its cells.
-export function snapBar(area) {
+// Its tiles: one per split layout (LAYOUTS: the whole tab arranged that way, the agent in
+// the cell it's dropped on, the tab's other panes in the rest), then a new tab. `fits(layout)`
+// says whether the tab's terminals and the agent fit a layout; a tile that doesn't is dim.
+// Returns the bar, its tiles and their cells (`key`: "<layout>:<cell>" or "tab").
+export function snapBar(area, fits = () => true) {
   if (!area) return null;
-  const tileW = 62, tileH = 40, gap = 10, pad = 10;
-  const w = pad * 2 + tileW * 3 + gap * 2, h = pad * 2 + tileH;
+  const n = LAYOUTS.length + 1, gap = 8, pad = 10;
+  const tileW = Math.max(40, Math.min(62, (area.w - 24 - pad * 2 - gap * (n - 1)) / n));
+  const tileH = Math.round(tileW * 0.65);
+  const w = pad * 2 + tileW * n + gap * (n - 1), h = pad * 2 + tileH;
   const bar = { x: area.x + (area.w - w) / 2, y: Math.max(4, area.y - h + 14), w, h };
   const tile = (i) => ({ x: bar.x + pad + i * (tileW + gap), y: bar.y + pad, w: tileW, h: tileH });
-  const t0 = tile(0), t1 = tile(1), t2 = tile(2);
-  const hw = (tileW - 3) / 2, hh = (tileH - 3) / 2;
-  const cells = [
-    { side: "left", rect: { x: t0.x, y: t0.y, w: hw, h: tileH } },
-    { side: "right", rect: { x: t0.x + hw + 3, y: t0.y, w: hw, h: tileH } },
-    { side: "top", rect: { x: t1.x, y: t1.y, w: tileW, h: hh } },
-    { side: "bottom", rect: { x: t1.x, y: t1.y + hh + 3, w: tileW, h: hh } },
-    { side: "tab", rect: t2 },
-  ];
-  return { bar, tiles: [t0, t1, t2], cells };
+  const tiles = [], cells = [];
+  LAYOUTS.forEach((l, i) => {
+    const t = tile(i), ok = fits(l);
+    tiles.push({ ...t, layout: l.name, disabled: !ok });
+    const inner = { x: t.x + 2, y: t.y + 2, w: t.w - 4, h: t.h - 4 };
+    l.cells.forEach((c, k) => cells.push({ key: `${l.name}:${k}`, layout: l.name, index: k, disabled: !ok, rect: cellRect(inner, c, 3) }));
+  });
+  const last = tile(LAYOUTS.length);
+  tiles.push(last);
+  cells.push({ key: "tab", side: "tab", rect: last });
+  return { bar, tiles, cells };
+}
+
+// Where a layout cell is in the tab: what's shown when the agent is over it in the bar.
+export function layoutZone(name, index, area, gap) {
+  const l = layoutNamed(name);
+  if (!l || !area) return null;
+  return { side: "layout", layout: name, index, cell: `${name}:${index}`, rect: cellRect(area, l.cells[index], gap), place: "layout", swap: null };
 }
 
 const inside = (p, r) => p.x >= r.x && p.x < r.x + r.w && p.y >= r.y && p.y < r.y + r.h;
@@ -158,8 +172,12 @@ export function zoneFor(side, target, area, gap) {
 // a quarter of the area from its corners); the middle makes a new tab.
 // `bar` (snapBar) wins where it is, its cells acting on `barTarget`.
 export function zoneAt(pt, area, targets, gap, bar, barTarget) {
-  const cell = bar && barTarget ? bar.cells.find((c) => inside(pt, c.rect)) : null;
-  if (cell) return { ...zoneFor(cell.side, barTarget, area, gap), cell: cell.side };
+  const cell = bar ? bar.cells.find((c) => inside(pt, c.rect)) : null;
+  if (cell) {
+    if (cell.disabled) return null;
+    if (cell.layout) return layoutZone(cell.layout, cell.index, area, gap);
+    return barTarget ? { ...zoneFor(cell.side, barTarget, area, gap), cell: cell.key } : null;
+  }
   if (bar && inside(pt, bar.bar)) return null;
   if (!area || !inside(pt, area)) return null;
   const t = targets.find((x) => inside(pt, x.rect));
@@ -184,6 +202,7 @@ export function zoneAt(pt, area, targets, gap, bar, barTarget) {
 export function zoneWords(z, area, lone, beside) {
   if (!z) return "";
   if (z.side === "tab") return "New tab";
+  if (z.side === "layout") { const l = layoutNamed(z.layout); return `${l.label}: ${l.words[z.index]}`; }
   const r = z.rect;
   const halfW = Math.abs(r.w - area.w / 2) < area.w * 0.1, fullW = r.w > area.w * 0.9;
   const halfH = Math.abs(r.h - area.h / 2) < area.h * 0.1, fullH = r.h > area.h * 0.9;

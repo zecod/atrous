@@ -231,9 +231,7 @@ fn request(
 ) -> std::result::Result<FetchResponse, String> {
     let client = match injected_client {
         Some(client) => client,
-        None => client_builder()
-            .build()
-            .map_err(|error| format!("creating HTTP client failed: {error}"))?,
+        None => shared_client()?,
     };
 
     let mut method = options.method;
@@ -310,6 +308,22 @@ fn rewrite_redirect_request(
         headers.remove(reqwest::header::CONTENT_LENGTH);
         headers.remove(reqwest::header::CONTENT_TYPE);
     }
+}
+
+/// One client for every request. Building one loads the system's root
+/// certificates and starts a runtime thread, which cost each `fetch` several
+/// milliseconds even to localhost (a mod following a drag sends one a frame).
+/// Its settings never change, so sharing it changes nothing else; it keeps
+/// connections alive between requests where the server allows.
+fn shared_client() -> std::result::Result<reqwest::blocking::Client, String> {
+    static CLIENT: std::sync::OnceLock<reqwest::blocking::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = client_builder()
+        .build()
+        .map_err(|error| format!("creating HTTP client failed: {error}"))?;
+    Ok(CLIENT.get_or_init(|| client).clone())
 }
 
 fn client_builder() -> reqwest::blocking::ClientBuilder {

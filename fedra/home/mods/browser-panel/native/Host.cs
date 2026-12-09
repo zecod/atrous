@@ -595,6 +595,7 @@ sealed class Host : ApplicationContext
             SetShown(true);
         }
         else StepFreeze(now);
+        SizeOtherTabs(now);
 
         if (target || overlayBlock) PollOverlays(now);
         if (overlayBlock && freeze == Freeze.Done && !frozen && (verifyPending || now - lastVerify > 1500) && now - freezeAt > 150 && !detecting)
@@ -631,11 +632,30 @@ sealed class Host : ApplicationContext
     {
         var r = WantRect();
         if (r == cur) return;
+        var old = cur;
         cur = r;
         var at = Screen(r.Location);
-        foreach (var t in tabs) { try { t.C.Bounds = new Rectangle(0, 0, r.Width, r.Height); } catch { } }
+        // A drag on the panel's edge sends a rectangle every frame: only the shown page follows each
+        // one (Activate sizes a tab when it's shown). Growing, the page gets its size before the window
+        // does; shrinking, after: either way no strip of the bare window shows between the two.
+        void Page() { try { if (active != null) active.C.Bounds = new Rectangle(0, 0, r.Width, r.Height); } catch { } }
+        bool shrinking = r.Width <= old.Width && r.Height <= old.Height;
+        if (!shrinking) Page();
         N.SetWindowPos(view.Handle, IntPtr.Zero, at.X, at.Y, r.Width, r.Height, N.SWP_NOACTIVATE | N.SWP_NOOWNERZORDER | N.SWP_NOZORDER);
+        if (shrinking) Page();
+        lastMove = Environment.TickCount64;
+        tabsBehind = tabs.Count > 1;
         Bump();
+    }
+
+    // The other tabs take the size once a resize settles (agents drive them at the panel's size too).
+    long lastMove;
+    bool tabsBehind;
+    void SizeOtherTabs(long now)
+    {
+        if (!tabsBehind || now - lastMove < 150) return;
+        tabsBehind = false;
+        foreach (var t in tabs) if (t != active) { try { t.C.Bounds = new Rectangle(0, 0, Math.Max(1, cur.Width), Math.Max(1, cur.Height)); } catch { } }
     }
 
     // The QPC clock in 100 ns ticks (what Windows.Graphics.Capture stamps frames with).

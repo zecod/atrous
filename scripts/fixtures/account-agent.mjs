@@ -12,6 +12,11 @@ const resumed = args.includes(tool === "codex" ? "resume" : "--resume");
 const id = "019a0000-0000-7000-8000-000000000001", other = "019a0000-0000-7000-8000-000000000002";
 const record = row => fs.appendFile(path.join(root, "runs.jsonl"), JSON.stringify(row) + "\n");
 await record({ type: "start", home, args, resumed, cwd: process.cwd() });
+if (tool === "claude") {
+  // Claude Code's live registry: <config>/sessions/<pid>.json, with its messaging name.
+  await fs.mkdir(path.join(home, "sessions"), { recursive: true });
+  await fs.writeFile(path.join(home, "sessions", `${process.pid}.json`), JSON.stringify({ pid: process.pid, name: resumed ? "fixture-peer-2" : "fixture-peer", nameSource: "derived" }));
+}
 const hard = env.FIXTURE_MODE !== "transient";
 const message = hard ? "You've hit your usage limit. Try again later." : "Rate limit reached, retry shortly";
 if (tool === "codex") {

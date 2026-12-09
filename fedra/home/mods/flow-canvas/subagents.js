@@ -80,18 +80,19 @@ export async function refresh(dir, files = null) {
   return signature(dir) !== before;
 }
 
-/** The subagents to show under this session's agent, oldest first. */
-export function shown(dir, now = Date.now()) {
+/** The subagents to show under this session's agent, oldest first. `since`: when the Claude Code
+ *  process now in the session started; one last written before then ended with an earlier one. */
+export function shown(dir, now = Date.now(), since = 0) {
   const e = dirs.get(dir);
   if (!e) return [];
   return [...e.subs.values()]
-    .map((s) => (s.state === "running" && now - s.lastAt > STALE_MS ? { ...s, state: "stopped" } : s))
+    .map((s) => (s.state === "running" && (now - s.lastAt > STALE_MS || s.lastAt < since) ? { ...s, state: "stopped" } : s))
     .filter((s) => s.state === "running" || (s.state === "done" && now - (s.lastAt ?? 0) < RECENT_MS))
     .sort((a, b) => (a.birthMs ?? 0) - (b.birthMs ?? 0));
 }
 
-export function runningCount(dir, now = Date.now()) {
-  return shown(dir, now).filter((s) => s.state === "running").length;
+export function runningCount(dir, now = Date.now(), since = 0) {
+  return shown(dir, now, since).filter((s) => s.state === "running").length;
 }
 
 export function hasRunning(dir) {

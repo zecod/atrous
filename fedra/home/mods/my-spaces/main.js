@@ -25,7 +25,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { spaces, machines, panes, agents, terminals, setAgentOrder, run, openOverlay, exec, core, theme, shared, setShared, watchFolder, window, layout, knownAgents, nextCommand } from "atrous";
 import { smartPress, smartMove, smartRelease } from "./smart-split.js"; // smart split: drag an agent onto the shown tab
-import { lastTurnSpeed, peekSpeed, speedNeedsRefresh, formatSpeed, claudeSessionDir } from "./speed.js"; // tokens/s of each finished turn
+import { lastTurnSpeed, peekSpeed, speedNeedsRefresh, formatSpeed, claudeSession } from "./speed.js"; // tokens/s of each finished turn
 import * as SA from "./subagents.js"; // Claude Code subagents: mini rows under their agent
 import * as T from "./trust.js"; // agents with no status report yet: starting, asking to trust their folder, or never reporting
 
@@ -62,6 +62,9 @@ function programIcon(p, size, color) {
   if (!p?.icon) return null;
   return p.tint ? svg(p.icon).size(size).flex_none().text_color(color) : image(p.icon).w(size).h(size).flex_none();
 }
+
+// Agent team teammates are Claude Code's: its icon, drawn in each teammate's color.
+const CLAUDE_ICON = "icons/claude.svg";
 
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
 const AGENT_ROW = 26; // px
@@ -622,7 +625,7 @@ export default class Spaces extends View {
   agentMenu(address, title, program, pane, pinned) {
     const r = peekSpeed(address);
     const cwd = (pane && panes().find((p) => p.pane === pane)?.cwd) || this.terms.get(address)?.cwd || null;
-    openOverlay({ mod: "agent-menu", kind: "popup", width: 236, height: 380, // smart split: was 230, room for "Move to this tab"
+    openOverlay({ mod: "agent-menu", kind: "popup", width: 264, height: 410, // smart split: was 230x380; room for "Move to this tab" and a Claude Code name
       props: { address, title, program, pane, pinned, cwd, sessionId: r?.sessionId ?? null, source: r?.source ?? null } });
   }
 
@@ -645,11 +648,12 @@ export default class Spaces extends View {
           live.add(a.address);
           const known = this.subDirs.get(a.address);
           const test = shared("subagents.test"); // testing only: one session folder for every agent
-          if (typeof test === "string") this.subDirs.set(a.address, { dir: test, pid: term.pid, at: now });
+          if (typeof test === "string") this.subDirs.set(a.address, { dir: test, since: 0, pid: term.pid, at: now });
           // Re-linked now and then: a /clear or a resumed session moves it to another folder.
+          // since: when its Claude Code process started (subagents of an earlier one have ended).
           else if (!known || known.pid !== term.pid || now - known.at > 30000) {
-            const dir = await claudeSessionDir(a, term).catch(() => null);
-            this.subDirs.set(a.address, { dir, pid: term.pid, at: now });
+            const s = await claudeSession(a, term).catch(() => null);
+            this.subDirs.set(a.address, { dir: s?.dir ?? null, since: s?.startedAt ?? 0, pid: term.pid, at: now });
           }
           const dir = this.subDirs.get(a.address)?.dir;
           if (!dir) continue;
@@ -670,9 +674,9 @@ export default class Spaces extends View {
   subSignature() {
     const now = Date.now();
     const out = [];
-    for (const [addr, { dir }] of this.subDirs) {
+    for (const [addr, { dir, since }] of this.subDirs) {
       if (!dir) continue;
-      for (const s of SA.shown(dir, now)) out.push([addr, s.id, s.state, SA.activityText(s), s.state === "running" && s.startAt ? Math.floor((now - s.startAt) / 60000) : 0]);
+      for (const s of SA.shown(dir, now, since)) out.push([addr, s.id, s.state, SA.activityText(s), s.state === "running" && s.startAt ? Math.floor((now - s.startAt) / 60000) : 0]);
     }
     return JSON.stringify(out);
   }
@@ -739,21 +743,21 @@ export default class Spaces extends View {
         .when(Boolean(right), (el) => el.child(div().flex_none().text_size(10.5).text_color(t.dim).child(right))));
   }
 
-  // The mark of a mini row: a small spinner, a check, or a dot.
-  miniMark(t, state) {
-    if (state === "working" || state === "running") return svg("mods/workspace-chrome/spinner.svg").size(10).text_color(t.working).spin(900);
-    if (state === "done") return svg("mods/my-spaces/check.svg").size(10).text_color(t.done ?? t.ansi2);
+  // The mark of a mini row: a small spinner, a check, or a dot; `color` (a teammate's) tints it.
+  miniMark(t, state, color = null) {
+    if (state === "working" || state === "running") return svg("mods/workspace-chrome/spinner.svg").size(10).text_color(color ?? t.working).spin(900);
+    if (state === "done") return svg("mods/my-spaces/check.svg").size(10).text_color(color ?? t.done ?? t.ansi2);
     if (state === "blocked") return div().size(6).rounded(3).bg(t.blocked);
-    return div().size(5).rounded(3).bg(t.dim);
+    return div().size(5).rounded(3).bg(color ?? t.dim);
   }
 
   // Claude Code subagents of agent `a`, as mini rows: running ones, and finished ones a little
   // while. More than three fold into "+N more" (click: show all).
-  ccSubRows(t, a, lead, base, hasMore) {
-    const dir = this.subDirs.get(a.address)?.dir;
+  ccSubRows(t, a, lead, base, hasMore, firstOk = true) {
+    const { dir, since } = this.subDirs.get(a.address) ?? {};
     if (!dir) return [];
     const now = Date.now();
-    let list = SA.shown(dir, now);
+    let list = SA.shown(dir, now, since);
     if (!list.length) return [];
     const open = this.subsOpen.has(a.address);
     const hidden = !open && list.length > 3 ? list.length - 3 : 0;
@@ -761,16 +765,20 @@ export default class Spaces extends View {
     const rows = list.map((s, j) => {
       const last = j === list.length - 1 && !hidden && !hasMore;
       const doing = SA.activityText(s);
+      // A teammate (agent teams): its own color and its name first, as Claude Code shows it, and
+      // Claude Code's icon in that color.
+      const color = s.teammate ? SA.teamColor(s.color) : null;
+      const mark = color ? svg(CLAUDE_ICON).size(11).text_color(color) : this.miniMark(t, s.state, color);
       const tip = [
-        s.description,
-        [s.type, s.background ? "background" : null].filter(Boolean).join(" · ") || null,
+        s.teammate && s.name ? `Teammate @${s.name}${s.color ? ` (${s.color})` : ""}: ${s.description}` : s.description,
+        s.teammate ? null : [s.type, s.background ? "background" : null].filter(Boolean).join(" · ") || null,
         s.state === "running" ? `Now: ${doing ?? "working"}${SA.runningFor(s, now) ? ` · running ${SA.runningFor(s, now)}` : ""}`
           : s.state === "done" ? `Done ${SA.ago(now - s.lastAt)} ago${s.result ? `: ${s.result.split("\n")[0].slice(0, 140)}` : ""}`
           : `Stopped ${SA.ago(now - s.lastAt)} ago`,
       ].filter(Boolean).join("\n");
       return this.miniRow(t, {
-        id: `cc-${a.address}-${s.id}`, lines: [...lead, last ? "└" : "├"], base, first: j === 0, tip,
-        mark: this.miniMark(t, s.state), title: s.description,
+        id: `cc-${a.address}-${s.id}`, lines: [...lead, last ? "└" : "├"], base, first: j === 0 && firstOk, tip,
+        mark, title: s.teammate && s.name ? `${s.name} · ${s.description}` : s.description,
         right: SA.runningFor(s, now),
         faded: s.state !== "running",
         action: () => run("pane.focus", { pane: a.pane }),
@@ -794,8 +802,8 @@ export default class Spaces extends View {
 
   // Working subagents of an agent (Claude Code's and Atrous's), for the rail badge.
   busySubs(address) {
-    const dir = this.subDirs.get(address)?.dir;
-    const cc = dir ? SA.runningCount(dir) : 0;
+    const { dir, since } = this.subDirs.get(address) ?? {};
+    const cc = dir ? SA.runningCount(dir, Date.now(), since) : 0;
     const ours = [...this.terms.values()].filter((k) => k.parent === address && k.state === "live").length;
     return cc + ours;
   }
@@ -888,7 +896,12 @@ export default class Spaces extends View {
   // lead: the tree lines of the levels above; more: siblings follow the last agent (worktrees).
   agentRows({ w }, t, lead = [], more = false) {
     if (this.agentsFolded.has(w.id)) return [];
-    const list = [...this.agentList.filter((a) => a.space === w.id), ...this.unreported.filter((a) => a.space === w.id)];
+    const all = [...this.agentList.filter((a) => a.space === w.id), ...this.unreported.filter((a) => a.space === w.id)];
+    // An agent team's teammates in panes of their own (accounts/tmux.mjs labels them with their
+    // lead) hang under their lead, not beside it.
+    const leadOf = (a) => this.terms.get(a.address)?.labels?.["atrous.lead"] ?? null;
+    const here = new Set(all.map((a) => a.address));
+    const list = all.filter((a) => !here.has(leadOf(a)));
     const base = this.iconX(false);
     return list.flatMap((a, i) => {
       const last = i === list.length - 1 && !more;
@@ -905,15 +918,17 @@ export default class Spaces extends View {
         drag: a.address, // smart split
       });
       const under = [...lead, last ? "" : "│"];
+      const mates = all.filter((x) => leadOf(x) === a.address);
       const hcSubs = this.subTree(a.address, under);
-      const ccRows = this.ccSubRows(t, a, under, base, hcSubs.length > 0);
+      const ccRows = this.ccSubRows(t, a, under, base, hcSubs.length > 0, !mates.length);
+      const mateRows = mates.map((m, j) => this.teammateRow(t, m, [...under, j === mates.length - 1 && !ccRows.length && !hcSubs.length ? "└" : "├"], base, j === 0));
       const subs = hcSubs.map(({ k, lines }, j) => {
         const listed = this.agentList.find((x) => x.address === k.address);
         const raw = listed?.status ?? stateOf(k);
         const status = raw === "error" ? "blocked" : raw === "done" ? "idle" : raw;
         const name = k.name || k.template || clean(k.title) || k.program?.name || k.address;
         return this.miniRow(t, {
-          id: `sub-${k.address}`, lines, base, first: j === 0 && !ccRows.length,
+          id: `sub-${k.address}`, lines, base, first: j === 0 && !ccRows.length && !mates.length,
           mark: this.miniMark(t, status), title: name,
           tip: [name, msgOf(k), "Click: peek at it"].filter(Boolean).join("\n"),
           faded: status === "idle",
@@ -922,7 +937,26 @@ export default class Spaces extends View {
           drag: k.address, // smart split
         });
       });
-      return [row, ...ccRows, ...subs];
+      return [row, ...mateRows, ...ccRows, ...subs];
+    });
+  }
+
+  // A teammate in its own pane, under its lead: Claude Code's icon in the teammate's color
+  // (atrous.color), "@name" and what its session is about. Click: its pane.
+  teammateRow(t, m, lines, base, first) {
+    const l = this.terms.get(m.address)?.labels ?? {};
+    const color = SA.teamColor(l["atrous.color"]);
+    const name = l["atrous.teammate"] ? `@${l["atrous.teammate"]}` : null;
+    const about = agentTitle(m);
+    const title = name ? (about !== m.program?.name && about !== m.address ? `${name} · ${about}` : name) : about;
+    const pic = color ? svg(CLAUDE_ICON).size(14).flex_none().text_color(color) : programIcon(m.program, 14, t.foreground);
+    return this.treeRow(t, {
+      id: `ag-${m.address}`, lines, base, first, on: m.focused, pic, title, status: m.status,
+      tip: [`Teammate ${name ?? ""}${l["atrous.color"] ? ` (${l["atrous.color"]})` : ""}`.trim(), about !== m.program?.name ? about : null, msgOf(this.terms.get(m.address)), this.speedOf?.(m)?.tip].filter(Boolean).join(" · "),
+      muted: m.status === "idle" && !m.focused,
+      action: () => run("pane.focus", { pane: m.pane }),
+      menu: () => this.agentMenu(m.address, title, m.program?.name, m.pane, m.pinned),
+      drag: m.address, // smart split
     });
   }
 
@@ -1059,7 +1093,9 @@ export default class Spaces extends View {
     };
     const tile = (a) => {
       const color = t[a.status] ?? t.dim;
-      const pic = programIcon(a.program, 12, a.status === "idle" ? t.muted : color);
+      // An agent team's teammate in its own pane: Claude Code's icon in its color (atrous.color).
+      const mate = SA.teamColor(this.terms.get(a.address)?.labels?.["atrous.color"]);
+      const pic = mate ? svg(CLAUDE_ICON).size(12).flex_none().text_color(mate) : programIcon(a.program, 12, a.status === "idle" ? t.muted : color);
       // Every working agent gets the beam (the one you're on: a brighter edge). Still when the window isn't in front.
       const beaming = a.status === "working" && this.windowActive !== false;
       if (beaming) {

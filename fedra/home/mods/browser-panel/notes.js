@@ -64,7 +64,9 @@ export const Notes = {
     this.menu = false;
     this.call("/inspect", { mode: next }, cx);
     if (this.st) this.st.inspect = next;
-    this.handle.focus();
+    // Natively the page draws the pick UI and reads C, S and Esc itself: it gets the keyboard now,
+    // so the first click on an element picks it rather than first bringing the page window forward.
+    if (next === "off" || !this.focusPage(cx)) this.handle.focus();
     cx.notify();
   },
 

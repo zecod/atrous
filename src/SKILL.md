@@ -32,6 +32,13 @@ modes keep their original behavior. Manual exits never trigger a handoff.
 The terminal's `atrous-account` label follows its current account; the JSON label
 `atrous.account.handoff` reports `switching`, `waiting` or `resumed`.
 
+A Claude Code lead started there that spawns an agent team (agent teams enabled) gets
+each teammate as a pane of its tab, the lead left and teammates stacked right; the
+teammates' terminals carry `atrous.lead`, `atrous.teammate` and `atrous.color`. A
+lead waiting at its prompt shows idle while its teammates work (`atrous.own-turn=idle`;
+`atc` alone still reports it working, as Claude Code does). A
+`teammateMode` the person set keeps Claude Code's own behavior.
+
 ## Show something when asked
 
 New spaces and tabs are shown immediately: only create them when asked.
@@ -43,6 +50,7 @@ focused pane.
 atrous do space.new --name api --folder /path/to/api
 atrous do tab.new --name "fix login" --argv '["claude"]' --task "Look at the login bug"
 atrous do pane.split --direction right --pane p12
+atrous do tab.arrange '{"layout":"grid","cells":["p12","p13",{"mod":"snap-assist"},{"mod":"snap-assist"}]}'
 atrous do agent.focus --terminal t7
 ```
 

@@ -176,6 +176,17 @@ function bookmarkCount(json) {
   return n;
 }
 
+// Page zoom stays this browser's own: Chrome's default and per-site zoom were chosen for a whole
+// window, and in the side panel they shrink or blow up pages (sites at 75% looked squashed).
+function keepOwnZoom(prefs, own) {
+  for (const key of ["default_zoom_level", "per_host_zoom_levels"]) {
+    if (prefs.partition) delete prefs.partition[key];
+    const mine = own?.partition?.[key];
+    if (mine !== undefined) (prefs.partition ??= {})[key] = mine;
+  }
+  return prefs;
+}
+
 async function portClosed(port) {
   try { await fetch(`http://127.0.0.1:${port}/json/version`, { signal: AbortSignal.timeout(1000) }); return false; } catch { return true; }
 }
@@ -271,6 +282,12 @@ async function main() {
       } else {
         const json = JSON.parse(await fsp.readFile(tmp, "utf8"));
         if (item.rel === "Bookmarks") entry.bookmarks = bookmarkCount(json);
+        if (item.rel === "Preferences") {
+          let own = null;
+          try { own = JSON.parse(await fsp.readFile(dst, "utf8")); } catch {}
+          keepOwnZoom(json, own);
+          await fsp.writeFile(tmp, JSON.stringify(json));
+        }
       }
       // Replace the panel profile's file (and any journal that belonged to the old one).
       await backup(dst);
