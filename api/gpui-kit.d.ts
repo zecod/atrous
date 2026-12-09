@@ -746,6 +746,9 @@ declare module "gpui-kit" {
     /** div/h_flex/v_flex: initial size and changed layout size, in logical pixels.
      * Runs after layout, even without pointer movement. Use a stable id. */
     on_size_change<Self extends Element>(this: Self, handler: (size: { width: number; height: number }, cx: Context) => void): Self;
+    /** Initial and changed layout rectangle, in window-client logical pixels.
+     * Includes moves without a size change; runs after layout. Use a stable id. */
+    on_bounds_change<Self extends Element>(this: Self, handler: (bounds: { x: number; y: number; width: number; height: number }, cx: Context) => void): Self;
     /** GPUI `InteractiveElement::on_hover`; reports both pointer entry and exit. */
     on_hover<Self extends Element>(this: Self, handler: (hovered: boolean, cx: Context) => void): Self;
     /**
@@ -20435,6 +20438,16 @@ declare module "gpui-kit" {
     add_polygon(points: ReadonlyArray<readonly [import("gpui-shell").PathCoordinate, import("gpui-shell").PathCoordinate]>, closed?: boolean): PathBuilder;
     close(): PathBuilder;
     dash_array(values: readonly number[]): PathBuilder;
+    /**
+     * Moves the dashes along the path, `speed` px a second (negative: backwards), for a
+     * stroke: a running edge, a marching outline. Without `dash_array` the dashes are 6/6.
+     * Runs natively while the window is in front (still in the back), a frame each time the
+     * dashes have moved a device pixel (at most ~60 a second: 30 px a second is 30 frames),
+     * and costs no render, materialize or layout of the view: its root redraws only the
+     * dashes. Each frame still redraws the window, so keep it slow. Each subpath flows from
+     * its `move_to` toward its end.
+     */
+    flow(speed: number): PathBuilder;
     build(): Path;
   }
   export const PathBuilder: {

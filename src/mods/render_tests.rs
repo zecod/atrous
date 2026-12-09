@@ -385,6 +385,9 @@ fn changes_retries_when_the_files_copy_owning_its_git_scan_closes_or_reloads(cx:
             let reads = preview_reads.clone();
             let mut values = fixture(true, Value::Null, updates("current", "current"));
             values.insert("focused".into(), Value::Null);
+            // Atrous's Changes looks only while its block is in front, and Classic stacks it
+            // under Files: shown here as a pane (no layout block), so it looks.
+            values.insert("layout".into(), Value::Null);
             let herdr = module(values, Rc::new(RefCell::new(Calls::default())))
                 .async_function("exec", move |a| {
                     let args = strings(a.get(1));
@@ -1923,7 +1926,7 @@ fn settings_machines_shows_wsl_distros_on_windows(cx: &mut TestAppContext) {
     .unwrap();
     assert!(tree4.contains("Restart to switch to Ubuntu"), "pending distro must be explicit: {tree4}");
     assert!(tree4.contains("st-wsl-button") && tree4.contains("Ubuntu (WSL)"), "selector must show the saved choice: {tree4}");
-    assert!(tree4.contains("Connected · hc"), "active connection must remain visible: {tree4}");
+    assert!(tree4.contains("Connected · atrous-core"), "active connection must remain visible: {tree4}");
     let mut local_lines = tree4.lines().skip_while(|line| !line.contains("st-local-machine"));
     let local_row = local_lines.next().expect("This computer row");
     let indent = local_row.len() - local_row.trim_start().len();
