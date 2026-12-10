@@ -31,6 +31,7 @@ import * as T from "./trust.js"; // agents with no status report yet: starting, 
 
 const PROMPTS = "agents.prompts"; // shared with Flow: address -> { app, question, keys }
 const UNREPORTED = "agents.unreported"; // shared with Flow: address -> { key, name, status }
+const HANDOFFS = "accounts.handoffs"; // shared with the usage card: address -> its atrous.account.handoff label
 
 // Tab id -> its name, for named tabs (an agent's tab is named after it: older builds' only clue).
 function tabNames(sp = spaces()) {
@@ -1163,6 +1164,11 @@ export default class Spaces extends View {
     if (JSON.stringify(asks) !== JSON.stringify(shared(PROMPTS) ?? {})) setShared(PROMPTS, asks);
     const quiet = Object.fromEntries(this.unreported.map((a) => [a.address, { key: a.program?.key, name: a.title, status: a.status }]));
     if (JSON.stringify(quiet) !== JSON.stringify(shared(UNREPORTED) ?? {})) setShared(UNREPORTED, quiet);
+    // Account handoffs (a launcher labels its terminal), for the usage card: this list redraws with
+    // terminals anyway; reading them in the card made it redraw with every agent's news too.
+    const handoffs = Object.fromEntries([...this.terms.values()].filter((k) => k.state === "live" && k.labels?.["atrous.account.handoff"])
+      .map((k) => [k.address, k.labels["atrous.account.handoff"]]));
+    if (JSON.stringify(handoffs) !== JSON.stringify(shared(HANDOFFS) ?? {})) setShared(HANDOFFS, handoffs);
     if (shared("agents.autoTrust") === true) {
       for (const a of this.unreported) {
         const e = this.prompts.get(a.address);

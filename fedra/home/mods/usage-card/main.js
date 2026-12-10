@@ -41,7 +41,7 @@
 
 import { View, div, image, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { readTextFile, writeTextFile, appHome, theme, layout, run, openOverlay, shared, setShared, notify, nextCommand, terminals } from "atrous";
+import { readTextFile, writeTextFile, appHome, theme, layout, run, openOverlay, shared, setShared, notify, nextCommand } from "atrous";
 import * as fs from "fs/promises";
 import { TOOLS, TOOL_KEYS, keyOf, cap, readState, updateState, publish, currentState, setActive, accountsOf, activeOf, homeOf, readLogin, readEmail, binding, limitName, pairRows, displayName, shortName, saveUsageSnapshot, beforeFetch, needsLogin, nowPct, staleness } from "./accounts-core.js";
 
@@ -238,12 +238,13 @@ export default class UsageCard extends View {
     if (JSON.stringify(shared("accounts.usage")) !== JSON.stringify(usage)) setShared("accounts.usage", { ...usage });
   }
 
+  // Account handoffs the launchers label their terminals with (atrous.account.handoff), as the
+  // sidebar shares them: reading terminals() here made this card redraw with every agent's news.
   async handoffs() {
     this.handoffSeen ??= new Set();
-    for (const terminal of terminals()) {
-      if (terminal.state !== "live") continue;
+    for (const label of Object.values(shared("accounts.handoffs") ?? {})) {
       let event;
-      try { event = JSON.parse(terminal.labels?.["atrous.account.handoff"] ?? "null"); } catch { continue; }
+      try { event = JSON.parse(label ?? "null"); } catch { continue; }
       if (!event?.id || !TOOLS[event.tool] || !["waiting", "resumed"].includes(event.phase)) continue;
       const key = `${event.id}:${event.phase}`;
       if (this.handoffSeen.has(key)) continue;
