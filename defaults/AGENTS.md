@@ -218,10 +218,15 @@ original CLI is gone: the CLI gets its exit keys, and one that ignores them (a d
 in its input) is ended. Without an eligible account the conversation stays open (`waiting`);
 once a quota check after the error shows its own account with room again, it stays there even
 when another account frees up (a reconnect, a reset). A failed account is not retried in that
-run until its known limit resets and a newer quota check succeeds. An account whose copies of
+run until its known limit resets and a newer quota check succeeds. A model's own weekly limit
+(Claude: Fable, ...) binds only a session that runs that model, by its last reply in the
+transcript, else `--model`, `ANTHROPIC_MODEL` or the settings' `model`; with none of these, only the
+limits all models share (5 hours, the week) apply, as on the usage card. An account whose copies of
 the main settings can't be refreshed (a file held open) starts with the copies it has.
 The usage card replaces credential-free `accounts/usage.json` on every pass; launch-private
-metadata in `data/account-runs/` is removed on exit. Once the session is known, the launcher
+metadata in `data/account-runs/` is removed on exit, and a folder whose launcher was killed (its
+terminal closed with the app, a reboot) at the next launch (`owner.json` names its launcher's
+process; a folder without it once nothing in it changed for 3 days). Once the session is known, the launcher
 sets the terminal's `atrous.resume` to that exact session (`--resume <id>`, Codex `resume <id>`)
 when it runs in the terminal's own folder, so after a reboot each agent comes back on its own
 conversation, not the folder's newest. Settings > Accounts shows numbers older than a pass with
@@ -238,8 +243,10 @@ Atrous gets `--teammate-mode tmux` and `bin/` first on its PATH, where Atrous ke
 own (`accounts/tmux.mjs`; `bin/tmux.json` says where atrous and atc are). Each teammate then opens
 as a pane of the lead's tab: the lead on the left, teammates stacked on the right
 (`tab.arrange` `left-and-stack`, when the tab holds only them). Teammate terminals carry
-`atrous.lead` (the lead's address), `atrous.teammate` (its name) and `atrous.color` (Claude Code's
-color for it: red, blue, green, yellow, purple, orange, pink, cyan); Fedra's pane header and
+`atrous.lead` (the lead's address), `atrous.teammate` (its name), `atrous.color` (Claude Code's
+color for it: red, blue, green, yellow, purple, orange, pink, cyan) and the lead's
+`atrous-account` (they run in the lead's account folder; Settings > Accounts counts them on that
+account; the launcher passes it to the lead as `ATROUS_ACCOUNT`); Fedra's pane header and
 sidebar show them in that color, under their lead. Claude Code counts such teammates (and
 subagents in the background) as its own work, so it would report `working` while they run: the
 launcher labels it `atrous.own-turn=idle` once its own turn is over (its transcript), and Atrous
