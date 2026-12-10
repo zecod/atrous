@@ -379,6 +379,36 @@ async function claudeQuota(session, home) {
   return false;
 }
 
+/**
+ * The model a Claude Code session runs, for the limits that bind it (a model's own weekly limit
+ * binds only that model): its last reply's model in the transcript (what /model picked too), else
+ * how it was started: --model, ANTHROPIC_MODEL, then settings (the project's local and shared, the
+ * account's). "" when nothing says: then only the limits all models share apply.
+ */
+export async function claudeModel({ transcript, args = [], env = {}, config, cwd }) {
+  let handle;
+  try {
+    handle = await fs.open(transcript, "r");
+    const { size } = await handle.stat(), n = Math.min(256_000, size), buffer = Buffer.alloc(n);
+    await handle.read(buffer, 0, n, size - n);
+    for (const line of buffer.toString("utf8").split("\n").reverse()) {
+      let row; try { row = JSON.parse(line); } catch { continue; }
+      const model = row?.message?.model;
+      if (row?.type === "assistant" && !row.isSidechain && !row.agentId && typeof model === "string" && model && !model.startsWith("<")) return model;
+    }
+  } catch {} finally { await handle?.close(); }
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--model" && args[i + 1]) return args[i + 1];
+    if (args[i].startsWith("--model=")) return args[i].slice(8);
+  }
+  if (env.ANTHROPIC_MODEL) return env.ANTHROPIC_MODEL;
+  for (const file of [path.join(cwd ?? "", ".claude", "settings.local.json"), path.join(cwd ?? "", ".claude", "settings.json"), path.join(config ?? "", "settings.json")]) {
+    const model = (await readJson(file))?.model;
+    if (typeof model === "string" && model) return model;
+  }
+  return "";
+}
+
 export async function supervise({ tool, command, args, accounts = HERE, env = process.env, interactive = Boolean(process.stdin.isTTY), executor, control, grace = 8000 }) {
   if (!VAR[tool]) throw new Error("Unknown account tool");
   const exe = executor ?? await executable(tool, command);
@@ -497,7 +527,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         } else if (ownLabel === null && !exited) { ownLabel = ""; await label("atrous.own-turn", ""); }
         if (reader) {
           const snapshot = await usage();
-          const blocked = binding(tool, snapshot?.[`${tool}:${account.id}`]).blocked;
+          const blocked = binding(tool, snapshot?.[`${tool}:${account.id}`], session?.model).blocked;
           for (const raw of await reader.read()) {
             let record;
             if (tool === "codex") record = codexRecord(raw.replace(/\x1b\[[0-9;]*m/g, ""), null);
@@ -538,15 +568,18 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         if (quota && session && (tool === "codex" || await claudeQuota(session, home))) {
           st = await state(); const snapshot = await usage();
           const model = quota.model || session.model;
+          // The limits that bind this session: a model's own limit only when it runs that model.
+          quota.limitModel ??= model || (tool === "claude" ? await claudeModel({ transcript: session.transcript, args: launchArgs, env, config: home, cwd: session.cwd }) : "");
+          const limitModel = quota.limitModel;
           // Its own account has room again (a check since the error says so): it stays, and
           // another account freeing up (a login, a reset) never moves it.
-          if (recovered(tool, snapshot?.[`${tool}:${account.id}`], quota.at, model, st?.auto?.threshold)) {
+          if (recovered(tool, snapshot?.[`${tool}:${account.id}`], quota.at, limitModel, st?.auto?.threshold)) {
             quota = null;
             if (announced) { announced = false; await label("atrous.account.handoff", ""); }
             await sleep(500);
             continue;
           }
-          const next = chooseAccount(st, snapshot, tool, account.id, failed, model);
+          const next = chooseAccount(st, snapshot, tool, account.id, failed, limitModel);
           if (next && await valid(next)) {
             const resumed = resumeArgs(tool, args, session.id, session.cwd, model);
             if (resumed && !exited && !stopped) {
@@ -555,7 +588,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
               const stillLinked = latest?.accounts?.some(a => a.tool === tool && a.id === next.id && a.dir === next.dir && !a.pending);
               if (!stillLinked || latest.auto?.enabled === false || latest.auto?.resume === false) { await sleep(500); continue; }
               if (exited || stopped) break;
-              failed.set(account.id, { at: Date.now(), resets: binding(tool, snapshot?.[`${tool}:${account.id}`], model).resets });
+              failed.set(account.id, { at: Date.now(), resets: binding(tool, snapshot?.[`${tool}:${account.id}`], limitModel).resets });
               await label("atrous.account.handoff", JSON.stringify({ id: `${runId}-${currentGeneration}`, phase: "switching", tool, from: account.id, to: next.id, name: title(next) }));
               if (exited || stopped) break;
               // Use the TUI's exit shortcut. Ctrl+C can reach the parent Node/npm shim when

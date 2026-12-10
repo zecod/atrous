@@ -3,10 +3,13 @@ export const FRESH_MS = 15 * 60_000;
 export const CONTINUE = "Continue the existing task from where you stopped at the account usage limit. Check the saved conversation and working files before retrying any interrupted action.";
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+// A model's own weekly limit (Claude: Fable, ...) binds only a session that runs that model; with
+// no known model, only the limits every model shares (5 hours, the week): the usage card's rule
+// (accounts-core.js binding). The launcher learns the model first (launch.mjs claudeModel).
 export function binding(tool, usage, model = "", now = Date.now()) {
   let best = { pct: 0, resets: null };
   for (const row of usage?.rows ?? []) {
-    if (tool === "claude" && row.kind === "model" && model && !String(model).toLowerCase().includes(String(row.label).toLowerCase().split(/\s+/)[0])) continue;
+    if (tool === "claude" && row.kind === "model" && !(model && String(model).toLowerCase().includes(String(row.label).toLowerCase().split(/\s+/)[0]))) continue;
     const pct = row.resets && row.resets <= now ? 0 : Math.max(0, Number(row.pct) || 0);
     if (pct >= best.pct) best = { pct, resets: row.resets ?? null };
   }
