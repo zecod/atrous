@@ -305,10 +305,13 @@ export default class Spaces extends View {
     const spaceOf = {};
     for (const s of sp) for (const t of s.tabs ?? []) spaceOf[t.id] = s;
     const busy = {};
+    // A place git said is no repo is asked again at most once a FALLBACK (a `git init` there),
+    // not after every turn of every agent in it.
+    const worth = (k) => this.git[k] !== null || this.unsure.has(k) || now - (this.checked[k] ?? 0) > FALLBACK;
     for (const p of ps) {
       if (!p.terminal || !spaceOf[p.tab]) continue;
       busy[p.pane] = p.status === "working" || !(p.program?.shell || p.program?.agent);
-      if (this.busy[p.pane] && !busy[p.pane]) this.sameRepo(at[spaceOf[p.tab].id], keys).forEach((k) => due.add(k));
+      if (this.busy[p.pane] && !busy[p.pane]) this.sameRepo(at[spaceOf[p.tab].id], keys).filter(worth).forEach((k) => due.add(k));
     }
     this.busy = busy;
     for (const m of machines()) {

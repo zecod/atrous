@@ -148,3 +148,23 @@ test("the sidebar asks git again when refs move, not when the index or objects d
   expect(refsMoved("/home/a/app/.git", ["/home/a/app/.git/refs/heads/topic"])).toBe(true);
   expect(refsMoved("/home/a/app/.git", ["/elsewhere/file"])).toBe(true); // can't tell: look
 });
+
+test("an agent's turn ending asks git again in a repo, and in a folder that isn't one only after a minute", () => {
+  // my-spaces/main.js without its imports: the class, with machines() and window() stubbed.
+  const src = readFileSync(new URL("../fedra/home/mods/my-spaces/main.js", import.meta.url), "utf8")
+    .replace(/^import .*$/gm, "").replace("export default class", "class").replace(/^export /gm, "");
+  const Spaces = new Function("View", "machines", "window", `${src}; return Spaces;`)(class {}, () => [], () => ({ active: false }));
+  const sp = [{ id: "s1", folder: "/work", tabs: [{ id: "tab1" }] }];
+  const ps = [{ pane: "p1", tab: "tab1", terminal: "t1", cwd: "/work", status: "idle", program: { agent: true } }];
+  const key = JSON.stringify([null, "/work"]);
+  const now = 1_000_000;
+  const after = (git: any, checked: number) => {
+    const v = Object.assign(Object.create(Spaces.prototype), {
+      git: { [key]: git }, unsure: new Set(), checked: { [key]: checked }, busy: { p1: true }, at: {}, ready: {}, folded: new Set(),
+    });
+    return v.due(now, sp, ps).has(key); // p1 was working, now isn't: its turn ended
+  };
+  expect(after({ repo: "r", name: "work" }, now - 1000)).toBe(true);
+  expect(after(null, now - 1000)).toBe(false); // git said "not a git repository" a second ago
+  expect(after(null, now - 61_000)).toBe(true); // a `git init` there since is still seen
+});
