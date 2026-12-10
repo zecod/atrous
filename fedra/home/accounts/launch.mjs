@@ -389,7 +389,8 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         console.log(`Atrous account: ${title(account)}`);
       }
       await label("atrous-account", `${tool}:${account.id}`);
-      const childEnv = { ...env, [VAR[tool]]: home };
+      // ATROUS_ACCOUNT: its agent team's panes (tmux.mjs) take the lead's account label.
+      const childEnv = { ...env, [VAR[tool]]: home, ATROUS_ACCOUNT: `${tool}:${account.id}` };
       const pinnedAuth = tool === "codex"
         ? env.OPENAI_API_KEY || env.CODEX_API_KEY || env.CODEX_ACCESS_TOKEN
         : env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.CLAUDE_CODE_USE_BEDROCK || env.CLAUDE_CODE_USE_VERTEX;

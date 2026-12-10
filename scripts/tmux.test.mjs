@@ -7,7 +7,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { shellWords, teammateCommand, respawnLine, tmuxArgs, tmux, replaceFile, leadOf, alive } from "../fedra/home/accounts/tmux.mjs";
+import { shellWords, teammateCommand, teammateEnv, respawnLine, tmuxArgs, tmux, replaceFile, leadOf, alive } from "../fedra/home/accounts/tmux.mjs";
 import { teammatePanes, withPath, claudeTurn, ownTurn } from "../fedra/home/accounts/launch.mjs";
 
 const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), "atrous-tmux-"));
@@ -164,6 +164,31 @@ test("Claude Code's teammates open as panes beside their lead, named and colored
   assert.equal(run(["kill-session", "-t", "claude-swarm"]).code, 0);
   assert.equal(run(["has-session", "-t", "claude-swarm"]).code, 1);
   assert.equal(run(["bogus-command"]).code, 1);
+  fs.rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("a teammate runs on its lead's account and says so (atrous-account), like its lead", () => {
+  const stateDir = scratch();
+  const atrous = fakeAtrous();
+  // The launcher starts the lead with its account's folder and name.
+  const lead = { ATC_TERMINAL_ID: "t1", ATROUS_ACCOUNT: "claude:work", CLAUDE_CONFIG_DIR: "/home/me/.config/atrous/accounts/claude/work" };
+  const run = (argv, env = lead) => tmux(["-L", "claude-swarm-42", ...argv], { atrous, env, stateDir, now: 1 });
+  assert.equal(run(["has-session", "-t", "cs"]).code, 1);
+  assert.equal(run(["new-session", "-d", "-s", "cs", "-n", "w", "-P", "-F", "#{pane_id}"], {}).out, "%t2\n", "a narrowed environment");
+  assert.equal(atrous.labels.t2["atrous-account"], "claude:work");
+  assert.equal(run(["split-window", "-t", "%t2", "-P", "-F", "#{pane_id}"], {}).out, "%t3\n");
+  assert.equal(atrous.labels.t3["atrous-account"], "claude:work");
+  // Its holder starts it in the lead's account folder, unless Claude names one itself.
+  assert.equal(run(["respawn-pane", "-k", "-t", "%t2", "--", `cd '/w' && env CLAUDECODE=1 '/opt/claude' --agent-name ux`]).code, 0);
+  const job = JSON.parse(fs.readFileSync(path.join(stateDir, "run-t2.json"), "utf8"));
+  const base = { PATH: "/bin", CLAUDE_CONFIG_DIR: "/somewhere/else" };
+  assert.equal(teammateEnv(job, teammateCommand(job.line), base).CLAUDE_CONFIG_DIR, lead.CLAUDE_CONFIG_DIR);
+  assert.equal(teammateEnv(job, teammateCommand(`cd /w && env CLAUDE_CONFIG_DIR=/own /opt/claude`), base).CLAUDE_CONFIG_DIR, "/own");
+  assert.equal(teammateEnv({ line: "x" }, teammateCommand("/opt/claude"), base).CLAUDE_CONFIG_DIR, "/somewhere/else", "an older job: as before");
+  // A lead the launcher didn't name an account for: no label (as before).
+  const other = fakeAtrous();
+  tmux(["-L", "plain", "new-session", "-d", "-s", "cs", "-n", "w"], { atrous: other, env: { ATC_TERMINAL_ID: "t1" }, stateDir });
+  assert.equal(other.labels.t2["atrous-account"], undefined);
   fs.rmSync(stateDir, { recursive: true, force: true });
 });
 

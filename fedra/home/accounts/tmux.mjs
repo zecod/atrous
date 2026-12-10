@@ -10,7 +10,9 @@
 //   -V                                      a version
 //   has-session / list-windows / list-panes  from the state below
 //   new-session / new-window / split-window  a pane split off the lead's (its first) or the last
-//       teammate's, running `node tmux.mjs __hold`: it waits for its command (respawn-pane)
+//       teammate's, running `node tmux.mjs __hold`: it waits for its command (respawn-pane).
+//       Labeled atrous.lead, atrous.agent=claude and the lead's atrous-account; the teammate
+//       runs in the lead's account folder (CLAUDE_CONFIG_DIR) unless Claude's command names one
 //   respawn-pane -k -t %X -- <command>      the command, handed to %X's holder, which runs it
 //       (also `-- /bin/sh -c <command>`: Claude Code 2.1.330+ when it holds \ $ ! or non-ASCII)
 //   select-pane -T <name>, set-option ... fg=<color>   labels atrous.teammate and atrous.color
@@ -242,10 +244,11 @@ function commandLine(argv, { atrous = null, env = process.env, now = Date.now(),
   const { server, command, flags, opts, rest } = tmuxArgs(argv);
   const state = load(stateDir, server);
   // Claude starts its swarm session with a narrowed environment: the lead (this Claude Code's
-  // terminal) and the core session are kept from the calls that have them (has-session comes first).
-  if (env.ATC_TERMINAL_ID && (state.lead !== env.ATC_TERMINAL_ID || state.atcSession !== (env.ATC_SESSION ?? null))) {
-    state.lead = env.ATC_TERMINAL_ID;
-    state.atcSession = env.ATC_SESSION ?? null;
+  // terminal), the core session, and the lead's account (the launcher's ATROUS_ACCOUNT, and its
+  // config folder) are kept from the calls that have them (has-session comes first).
+  const lead0 = { lead: env.ATC_TERMINAL_ID, atcSession: env.ATC_SESSION ?? null, account: env.ATROUS_ACCOUNT ?? null, config: env.CLAUDE_CONFIG_DIR ?? null };
+  if (env.ATC_TERMINAL_ID && Object.entries(lead0).some(([k, v]) => (state[k] ?? null) !== v)) {
+    Object.assign(state, lead0);
     save(stateDir, server, state);
   }
   atrous ??= realAtrous({ atcSession: state.atcSession });
@@ -277,8 +280,9 @@ function commandLine(argv, { atrous = null, env = process.env, now = Date.now(),
     });
     const id = `%${reply.terminal}`;
     state.panes[id] = { session, window, pane: reply.pane, terminal: reply.terminal, at: now };
-    // A Claude Code (atrous.agent) of this lead's team; select-pane and set-option add its name and color.
-    atrous.label(reply.terminal, { "atrous.lead": lead, "atrous.agent": "claude" });
+    // A Claude Code (atrous.agent) of this lead's team, on the lead's account (atrous-account:
+    // Settings counts it there); select-pane and set-option add its name and color.
+    atrous.label(reply.terminal, { "atrous.lead": lead, "atrous.agent": "claude", ...(state.account ? { "atrous-account": state.account } : {}) });
     arrange(atrous, state, lead);
     if (shown?.tab === home.tab && shown.focused_pane) {
       try { atrous.do("pane.focus", { pane: shown.focused_pane }); } catch {}
@@ -334,7 +338,7 @@ function commandLine(argv, { atrous = null, env = process.env, now = Date.now(),
       // as soon as the holder reads it.
       fs.mkdirSync(stateDir, { recursive: true });
       const file = path.join(stateDir, `run-${p.terminal}.json`);
-      fs.writeFileSync(`${file}.tmp`, JSON.stringify({ line, at: now }), { mode: 0o600 });
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify({ line, at: now, config: state.config ?? null }), { mode: 0o600 });
       replaceFile(`${file}.tmp`, file);
       return ok();
     }
@@ -431,6 +435,13 @@ export function alive(pid) {
   try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; }
 }
 
+/** A teammate's environment: the holder's (`base`), in its lead's account folder (`job.config`,
+ * CLAUDE_CONFIG_DIR: the holder's pane starts from the core's environment, not the lead's),
+ * then what Claude's command sets itself. */
+export function teammateEnv(job, cmd, base = process.env) {
+  return { ...base, ...(job?.config ? { CLAUDE_CONFIG_DIR: job.config } : {}), ...cmd.env };
+}
+
 // A teammate and what it started (its MCP servers, its shells).
 function endTree(child) {
   if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
@@ -449,7 +460,7 @@ async function hold() {
       let cmd;
       try { cmd = teammateCommand(job.line); } catch (e) { console.error(`Couldn't start the teammate: ${e.message}`); return 1; }
       return await new Promise((resolve) => {
-        const child = spawn(cmd.argv[0], cmd.argv.slice(1), { cwd: cmd.cwd ?? process.cwd(), env: { ...process.env, ...cmd.env }, stdio: "inherit" });
+        const child = spawn(cmd.argv[0], cmd.argv.slice(1), { cwd: cmd.cwd ?? process.cwd(), env: teammateEnv(job, cmd), stdio: "inherit" });
         // A lead that ended without shutting its team down (it crashed, was killed, or its
         // terminal closed) leaves no one to talk to: the teammate ends too, and its pane closes.
         let lead = null;
