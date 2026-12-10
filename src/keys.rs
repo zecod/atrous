@@ -93,9 +93,40 @@ fn defaults() -> Sections {
     serde_json::from_str(DEFAULTS).expect("defaults/keys.json is valid")
 }
 
+type Stamp = Option<(u64, std::time::SystemTime)>;
+type Listed = std::collections::HashMap<std::path::PathBuf, (Stamp, Stamp, Vec<(String, String, String)>)>;
+
+/// The last listing of each keys.json and what it came from: the file and
+/// the mods folder as they were (a mod folder added or removed changes which
+/// bindings show). Mods ask for it on redraws (menus, bars, help): reading
+/// and parsing the file every time held the UI thread.
+static LISTED: std::sync::Mutex<Option<Listed>> = std::sync::Mutex::new(None);
+
+fn stamp(path: &std::path::Path) -> Stamp {
+    std::fs::metadata(path).ok().and_then(|m| Some((m.len(), m.modified().ok()?)))
+}
+
 /// Every binding as `(section, keys, action)`, for the keybind help.
 pub fn listing() -> Vec<(String, String, String)> {
-    let text = std::fs::read_to_string(path()).unwrap_or_default();
+    listing_in(&path(), &crate::mods::mods_dir())
+}
+
+fn listing_in(file: &std::path::Path, mods: &std::path::Path) -> Vec<(String, String, String)> {
+    let (file_stamp, mods_stamp) = (stamp(file), stamp(mods));
+    let mut listed = LISTED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let listed = listed.get_or_insert_with(Default::default);
+    if let Some((f, m, list)) = listed.get(file)
+        && *f == file_stamp && *m == mods_stamp
+    {
+        return list.clone();
+    }
+    let list = read_listing(file, mods);
+    listed.insert(file.to_path_buf(), (file_stamp, mods_stamp, list.clone()));
+    list
+}
+
+fn read_listing(file: &std::path::Path, mods: &std::path::Path) -> Vec<(String, String, String)> {
+    let text = std::fs::read_to_string(file).unwrap_or_default();
     let sections: Sections = serde_json::from_str(&text).unwrap_or_else(|_| defaults());
     let mut out = Vec::new();
     for (s, keys) in sections {
@@ -103,7 +134,7 @@ pub fn listing() -> Vec<(String, String, String)> {
             match a {
                 Binding::String(a) => {
                     let a = current(&a);
-                    if !gone_mod(&a) {
+                    if !gone_mod_in(&a, mods) {
                         out.push((s.clone(), k, a));
                     }
                 }
@@ -203,9 +234,13 @@ pub(crate) fn current(action: &str) -> String {
 
 /// A mod's command whose mod is gone (0.1.x's `ribbon.next`): bound to nothing.
 fn gone_mod(action: &str) -> bool {
+    gone_mod_in(action, &crate::mods::mods_dir())
+}
+
+fn gone_mod_in(action: &str, mods: &std::path::Path) -> bool {
     let name = action.split_once(':').map_or(action, |(n, _)| n);
     crate::commands::find(name).is_none()
-        && name.split_once('.').is_some_and(|(m, _)| !m.starts_with("frame-") && !crate::mods::mods_dir().join(m).is_dir())
+        && name.split_once('.').is_some_and(|(m, _)| !m.starts_with("frame-") && !mods.join(m).is_dir())
 }
 
 fn valid_action(action: &str) -> bool {
@@ -383,6 +418,30 @@ mod tests {
         // Once: going back to space.new afterwards sticks.
         std::fs::write(&path, old).unwrap();
         assert_eq!(super::move_defaults(&path, &done, old.to_owned()), old);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_listing_is_read_again_only_when_keys_json_or_the_mods_folder_changes() {
+        let dir = std::env::temp_dir().join(format!("atrous-keys-listed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (file, mods) = (dir.join("keys.json"), dir.join("mods"));
+        std::fs::create_dir_all(&mods).unwrap();
+        let bound = |list: &[(String, String, String)], keys: &str| list.iter().find(|(_, k, _)| k == keys).map(|(_, _, a)| a.clone());
+        std::fs::write(&file, r#"{"global":{"ctrl-f1":"tab.new","ctrl-f2":"probe-mod.go"}}"#).unwrap();
+        let first = super::listing_in(&file, &mods);
+        assert_eq!(bound(&first, "ctrl-f1").as_deref(), Some("tab.new"));
+        assert_eq!(bound(&first, "ctrl-f2"), None, "its mod isn't there");
+        // The same length and time: not read again (this text would list otherwise).
+        let when = std::fs::metadata(&file).unwrap().modified().unwrap();
+        std::fs::write(&file, r#"{"global":{"ctrl-f1":"tab.end","ctrl-f2":"probe-mod.go"}}"#).unwrap();
+        std::fs::File::options().write(true).open(&file).unwrap().set_modified(when).unwrap();
+        assert_eq!(super::listing_in(&file, &mods), first);
+        // An edit, then a mod folder added: read again.
+        std::fs::write(&file, r#"{"global":{"ctrl-f1":"space.new","ctrl-f2":"probe-mod.go"}}"#).unwrap();
+        assert_eq!(bound(&super::listing_in(&file, &mods), "ctrl-f1").as_deref(), Some("space.new"));
+        std::fs::create_dir(mods.join("probe-mod")).unwrap();
+        assert_eq!(bound(&super::listing_in(&file, &mods), "ctrl-f2").as_deref(), Some("probe-mod.go"));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1,11 +1,11 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 // Personal copy of the shipped `files` mod (cloned from 0.1.12). Changes:
-// - Windows folders are listed with Node (~0.1 s) instead of a new PowerShell
-//   per folder (~0.5-1 s each, every expand and every 10 s refresh); PowerShell
-//   stays the fallback when Node isn't installed.
+// - Windows folders are listed by the Files mod's list.cmd (cmd: ~0.1 s, no Node
+//   needed) instead of a new PowerShell per folder (seconds of CPU each, every
+//   expand and every refresh).
 // - Opening a file widens a narrow panel (back restores its width).
 // - Markdown files open rendered, with Preview / Raw tabs.
-// - Looks at the disk (Node listing + two git runs) only while someone can see it: not
+// - Looks at the disk (a listing + two git runs) only while someone can see it: not
 //   while the panel is hidden or another panel is in front (the copy stays alive and its
 //   timer kept spawning processes every 10 s), nor while the window is in the background.
 //   A change meanwhile is remembered and refreshed the moment it shows again. Bursts of
@@ -13,7 +13,7 @@
 //   what it shows changed.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState, TextView } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, layout, run } from "atrous";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, layout, run, appHome } from "atrous";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -53,13 +53,6 @@ const MARK_TIP = { C: "Conflict", D: "Deleted inside", M: "Modified", A: "Added"
 const markColor = (t, m) => (m === "C" || m === "D" ? t.ansi1 : m === "M" ? t.ansi3 : t.ansi2);
 const MARKDOWN = new Set(["md", "markdown", "mdx", "mdown"]);
 
-// One folder's entries as JSON; links/junctions count as folders when their target is one.
-const NODE_LIST = "const fs=require('fs'),path=require('path');const p=process.argv[1];const out=[];"
-  + "for(const d of fs.readdirSync(p,{withFileTypes:true})){if(d.name==='.git')continue;let dir=d.isDirectory();"
-  + "if(d.isSymbolicLink()){try{dir=fs.statSync(path.join(p,d.name)).isDirectory()}catch{dir=false}}"
-  + "out.push({name:d.name,dir});if(out.length>500)break}process.stdout.write(JSON.stringify(out))";
-let nodeWorks = true;
-
 function location() {
   const space = spaces().find(s => s.active), f = focused();
   const pane = f?.pane ? panes().find(p => p.pane === f.pane) : null;
@@ -71,20 +64,24 @@ const LANG = { ts: "js", tsx: "js", mts: "js", cts: "js", jsx: "js", mjs: "js", 
 const PER_FOLDER = 500, TOTAL = 5000;
 
 async function directory(path, on) {
-  if (!on && window()?.platform === "windows" && nodeWorks) {
-    let r = null;
-    try { r = await exec("node", ["-e", NODE_LIST, path]); }
-    catch { nodeWorks = false; } // no Node: PowerShell below from now on
-    if (r && r.code === 0) return JSON.parse(r.stdout || "[]");
-    if (r && r.code !== 0) throw new Error(r.stderr.split("\n").find((l) => /Error/.test(l)) || r.stderr || "Cannot list this folder");
-  }
+  // Here on Windows: the Files mod's lister (mods/files/list.cmd), run in the folder. cmd starts
+  // in tens of milliseconds (PowerShell took seconds of CPU per folder; Node isn't always there).
+  // It prints every name, then the folders among them, then each link or other reparse point as
+  // D: (it leads to a folder now) or F: (a file link, a dangling one).
   if (!on && window()?.platform === "windows") {
-    // Windows PowerShell otherwise uses the console code page; exec decodes UTF-8.
-    // Reparse points keep directory attributes even when dangling; check their target.
-    const r = await exec("powershell", ["-NoProfile", "-Command", "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); & { param($p) @(Get-ChildItem -LiteralPath $p -Force -ErrorAction Stop | Where-Object Name -ne '.git' | Select-Object -First 501 | ForEach-Object { @{ name=$_.Name; dir=($_.PSIsContainer -and (-not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) -or ($_.Target -and [IO.Directory]::Exists(([IO.Path]::Combine([IO.Path]::GetDirectoryName($_.FullName), $_.Target[0])))))) } }) | ConvertTo-Json -Compress } '" + path.replaceAll("'", "''") + "'"]);
+    const r = await exec(`${appHome()}/mods/files/list.cmd`.replace(/\//g, "\\"), [], { cwd: path });
     if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
-    const result = JSON.parse(r.stdout || "[]");
-    return Array.isArray(result) ? result : [result];
+    const names = [], dirs = new Set(), links = new Map();
+    let part = 0;
+    for (const line of r.stdout.split(/\r?\n/)) {
+      if (line === "::D::" || line === "::L::") { part++; continue; }
+      if (!line) continue;
+      if (part === 0) names.push(line);
+      else if (part === 1) dirs.add(line);
+      else links.set(line.slice(2), line.startsWith("D:"));
+    }
+    return names.filter((name) => name !== ".git").slice(0, 501)
+      .map((name) => ({ name, dir: links.has(name) ? links.get(name) : dirs.has(name) }));
   }
   const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
   const r = await exec("sh", ["-c", script, "files", path], { on });

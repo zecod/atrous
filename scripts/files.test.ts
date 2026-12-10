@@ -5,11 +5,15 @@ import { join } from "node:path";
 
 const source = await readFile(new URL("../defaults/mods/files/main.js", import.meta.url), "utf8");
 const directorySource = source.slice(source.indexOf("async function directory("), source.indexOf("\nexport default class"));
-const loadDirectory = (exec: Function, platform: string, settings = {}) => new Function("exec", "window", "settings", `${directorySource}; return directory;`)(exec, () => ({ platform }), () => settings);
+// appHome: where mods/files/list.cmd (the Windows lister) is, as the app installs it.
+const appHome = () => decodeURIComponent(new URL("../defaults", import.meta.url).pathname).replace(/^\/([A-Za-z]:)/, "$1");
+const loadDirectory = (exec: Function, platform: string, settings = {}) => new Function("exec", "window", "settings", "appHome", `${directorySource}; return directory;`)(exec, () => ({ platform }), () => settings, appHome);
 const directory = loadDirectory(
-  async (command: string, args: string[]) => {
+  async (command: string, args: string[], options?: { cwd?: string }) => {
     // Hidden like the app's spawns: a visible console would give PowerShell UTF-8 and hide code page bugs.
-    const p = Bun.spawn([command, ...args], { stdout: "pipe", stderr: "pipe", windowsHide: true });
+    // A .cmd program runs through cmd, as the app's Rust spawn does.
+    const argv = /\.cmd$/i.test(command) ? ["cmd", "/d", "/c", command, ...args] : [command, ...args];
+    const p = Bun.spawn(argv, { cwd: options?.cwd, stdout: "pipe", stderr: "pipe", windowsHide: true });
     const [code, stdout, stderr] = await Promise.all([p.exited, new Response(p.stdout).text(), new Response(p.stderr).text()]);
     return { code, stdout, stderr };
   },
@@ -144,7 +148,7 @@ test("Files follows directory links one level at a time", async () => {
 
 test("Files uses guest shell only for WSL or remote folders on Windows", async () => {
   for (const [platform, wsl, on, command] of [
-    ["windows", null, null, "powershell"],
+    ["windows", null, null, `${appHome()}/mods/files/list.cmd`.replace(/\//g, "\\")],
     ["windows", "Ubuntu", null, "sh"],
     ["windows", null, "remote", "sh"],
     ["linux", null, null, "sh"],
@@ -154,7 +158,7 @@ test("Files uses guest shell only for WSL or remote folders on Windows", async (
     const list = loadDirectory(
       async (name: string, args: string[], options: unknown) => {
         calls.push([name, args, options]);
-        return { code: 0, stdout: name === "sh" ? "f\0note.txt\0" : '[{"name":"note.txt","dir":false}]', stderr: "" };
+        return { code: 0, stdout: name === "sh" ? "f\0note.txt\0" : "note.txt\r\n::D::\r\n::L::\r\n", stderr: "" };
       }, platform as string, { wsl },
     );
     const path = "/home/O'Brien [literal]/中文";
@@ -163,6 +167,8 @@ test("Files uses guest shell only for WSL or remote folders on Windows", async (
     if (command === "sh") {
       expect(calls[0][1].at(-1)).toBe(path);
       expect(calls[0][2]).toEqual({ on });
+    } else {
+      expect(calls[0][2]).toEqual({ cwd: path }); // the folder isn't in the command: nothing to quote
     }
   }
 });

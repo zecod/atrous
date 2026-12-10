@@ -69,6 +69,7 @@ const MAX_BYTES = 64 * 1024 * 1024;
 const memo = new Map(); // address -> { key, pid, promise, result, reason }
 const links = new Map(); // terminal pid -> claude pid
 const misses = new Map(); // terminal pid -> the session files there were when nothing under it had one
+const codexes = new Map(); // terminal pid -> { pid, created, tops, at }: its Codex process, as listed
 const files = new Map(); // address -> { file, size, mtimeMs, anchorKey, result }
 let plist = null; // { at, done, promise } process listing, shared while taken and for 5 s after
 
@@ -142,7 +143,7 @@ export function formatSpeed(r) {
 }
 
 export function clearSpeedCache() {
-  memo.clear(); links.clear(); misses.clear(); files.clear(); plist = null;
+  memo.clear(); links.clear(); misses.clear(); codexes.clear(); files.clear(); plist = null;
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -243,21 +244,32 @@ async function claudeLink(agent, terminal) {
 
 const isCodex = (p) => /^codex(\.exe)?$/i.test(p?.name ?? "");
 
-async function codex(agent, terminal, force) {
-  const procs = await processList();
-  if (!procs || !procs.has(terminal.pid)) return fail("no process listing for this terminal");
-  const mine = descendants(procs, terminal.pid).filter(isCodex).sort((a, b) => a.created - b.created);
-  if (!mine.length) return fail("no Codex process under this terminal");
-  const proc = mine[0];
-  const tops = [...procs.values()].filter((p) => isCodex(p) && !isCodex(procs.get(p.ppid)));
+// The Codex process under a terminal stays while it runs: listed once (a process listing is ~1 s of
+// CPU on Windows), not at every turn's end; the helper run below checks it's still there. `again`:
+// one listing more when it isn't (it exited; another Codex there now).
+async function codex(agent, terminal, force, again = true) {
+  let proc = codexes.get(terminal.pid);
+  if (!proc) {
+    const procs = await processList();
+    if (!procs || !procs.has(terminal.pid)) return fail("no process listing for this terminal");
+    const mine = descendants(procs, terminal.pid).filter(isCodex).sort((a, b) => a.created - b.created);
+    if (!mine.length) return fail("no Codex process under this terminal");
+    const tops = [...procs.values()].filter((p) => isCodex(p) && !isCodex(procs.get(p.ppid))).length;
+    proc = { pid: mine[0].pid, created: mine[0].created, tops, at: Date.now() };
+    codexes.set(terminal.pid, proc);
+  }
   const dirs = [];
   for (let d = new Date(proc.created - 86400000); d.getTime() <= Date.now() + 86400000 && dirs.length < 16; d = new Date(d.getTime() + 86400000)) {
     const pad = (n) => String(n).padStart(2, "0");
     dirs.push(`${CODEX}/sessions/${d.getFullYear()}/${pad(d.getMonth() + 1)}/${pad(d.getDate())}`);
   }
-  const found = await helper({ op: "codex-find", dirs, cwd: terminal.cwd, sinceMs: proc.created - 2000 });
+  const found = await helper({ op: "codex-find", dirs, cwd: terminal.cwd, sinceMs: proc.created - 2000, alive: proc.pid });
   let cands = found?.files ?? [];
-  if (cands.length > 1 && tops.length === 1) cands = [cands.sort((a, b) => b.mtimeMs - a.mtimeMs)[0]];
+  // Gone, or several rollouts with a count of Codex processes over 5 minutes old: listed again.
+  const stale = found?.gone || (cands.length > 1 && Date.now() - proc.at > 300000);
+  if (stale && again) { codexes.delete(terminal.pid); return codex(agent, terminal, force, false); }
+  if (found?.gone) return fail("its Codex process exited");
+  if (cands.length > 1 && proc.tops === 1) cands = [cands.sort((a, b) => b.mtimeMs - a.mtimeMs)[0]];
   if (cands.length !== 1) {
     return fail(cands.length ? "several Codex sessions in this folder: no reliable link" : "no Codex rollout for this folder since the process started");
   }
@@ -414,6 +426,8 @@ function speedHelper(argJson) {
   }
 
   if (a.op === "codex-find") {
+    // The Codex process it was linked to: still running? (signal 0 only tests; EPERM: it's there)
+    if (a.alive) { try { process.kill(a.alive, 0); } catch (e) { if (e.code === "ESRCH") return print({ gone: true }); } }
     const want = norm(a.cwd); const out = [];
     for (const d of a.dirs) {
       let names = []; try { names = fs.readdirSync(d); } catch (e) { continue; }

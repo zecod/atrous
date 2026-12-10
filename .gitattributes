@@ -18,3 +18,5 @@ core/scripts/mac-sign text eol=lf
 core/scripts/manifest text eol=lf
 core/scripts/notices text eol=lf
 core/scripts/package text eol=lf
+# cmd reads its scripts line by line: they check out with CRLF whatever core.autocrlf says.
+*.cmd text eol=crlf

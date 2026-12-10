@@ -1,7 +1,7 @@
 // A lazy file browser for the focused pane's folder, with bounded read-only previews.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Editor, EditorState } from "gpui-base";
-import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props } from "atrous";
+import { spaces, panes, focused, exec, readTextFile, watchFolder, theme, settings, window, props, appHome } from "atrous";
 
 // The panels share data in one VM, but their host tasks belong to separate copies.
 const scans = globalThis[Symbol.for("atrous.repoStatus.v2")] ??= new Map();
@@ -69,7 +69,7 @@ async function directory(path, on) {
     const result = JSON.parse(r.stdout || "[]");
     return Array.isArray(result) ? result : [result];
   };
-  if (!on && window()?.platform === "windows" && !settings()?.wsl) return windowsDirectory();
+  if (!on && window()?.platform === "windows" && !settings()?.wsl) return localWindowsDirectory(path);
   const script = 'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name"; n=$((n+1)); [ "$n" -gt 500 ] && break; done; test -d "$1"';
   let r;
   try { r = await exec("sh", ["-c", script, "files", path], { on }); }
@@ -81,6 +81,27 @@ async function directory(path, on) {
   const fields = r.stdout.split("\0"), out = [];
   for (let i = 0; i + 1 < fields.length; i += 2) out.push({ name: fields[i + 1], dir: fields[i] === "d" });
   return out;
+}
+
+// A folder here on Windows: list.cmd, beside this file, run in it. cmd starts in tens of
+// milliseconds where PowerShell took seconds of CPU for every folder listed. It prints every name,
+// then the folders among them, then each link or other reparse point as D: (it leads to a folder
+// now: a junction, a folder link, a OneDrive folder) or F: (a file link, a dangling one).
+async function localWindowsDirectory(path) {
+  const lister = `${appHome()}/mods/files/list.cmd`.replace(/\//g, "\\");
+  const r = await exec(lister, [], { cwd: path });
+  if (r.code !== 0) throw new Error(r.stderr || "Cannot list this folder");
+  const names = [], dirs = new Set(), links = new Map();
+  let part = 0;
+  for (const line of r.stdout.split(/\r?\n/)) {
+    if (line === "::D::" || line === "::L::") { part++; continue; }
+    if (!line) continue;
+    if (part === 0) names.push(line);
+    else if (part === 1) dirs.add(line);
+    else links.set(line.slice(2), line.startsWith("D:"));
+  }
+  return names.filter((name) => name !== ".git").slice(0, 501)
+    .map((name) => ({ name, dir: links.has(name) ? links.get(name) : dirs.has(name) }));
 }
 
 export default class Files extends View {
