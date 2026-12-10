@@ -14,6 +14,7 @@ The entries from 0.1.23 down are herdr-core's history, kept as they were.
 
 ### Fixed
 - Planned restarts and updates keep the core's environment for new terminals (herdr-core#21, the one fix after 0.1.18).
+- A terminal keeps its size when the window controlling it detaches, until another viewer takes control, instead of jumping to another viewer's size.
 - From herdr-core after 0.1.23: a terminal printing a lot no longer slows the others down, `atc wait --children` returns at once when no child is busy, `atc read` keeps a full-screen program's history past inline pictures and says why a read is incomplete, waits end when their caller goes away, and `atc run` keeps a waited terminal's output.
 - The device network herdr-core added (unreleased, its commands hidden) uses no hosted service or relays by default: Atrous runs none and never uses herdr's, so nothing is contacted unless you name your own.
 
