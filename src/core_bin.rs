@@ -316,6 +316,26 @@ fn needs_handover(have: &str, ours: &str, exe: Option<&Path>) -> bool {
     !exe.is_some_and(shipped_with_atrous)
 }
 
+/// Whether the core file was written after the running core started: it runs
+/// older code than the file holds. Its uptime is monotonic and can only make
+/// the start look later, so a doubt never restarts a core needlessly. A
+/// second of slack for the two clocks.
+fn replaced_since_start(modified: Option<std::time::SystemTime>, uptime_ms: Option<u64>, now: std::time::SystemTime) -> bool {
+    let (Some(modified), Some(uptime)) = (modified, uptime_ms) else { return false };
+    let Some(started) = now.checked_sub(Duration::from_millis(uptime)) else { return false };
+    modified > started + Duration::from_secs(1)
+}
+
+/// The same file name, as Windows compares them: any case, either slash.
+fn same_path(a: &Path, b: &Path) -> bool {
+    if cfg!(windows) {
+        let norm = |p: &Path| p.to_string_lossy().replace('/', "\\").to_lowercase();
+        norm(a) == norm(b)
+    } else {
+        a == b
+    }
+}
+
 /// A core Atrous ships: beside an `atrous` binary (a real file, not the link
 /// in ~/.local/bin), or the helper bundle inside Atrous.app.
 fn shipped_with_atrous(exe: &Path) -> bool {
@@ -349,7 +369,16 @@ pub fn handover() -> Result<Option<String>, String> {
     let have = status.get("version").and_then(|v| v.as_str()).unwrap_or("0.0.0").to_owned();
     let want = version(&ours).map(|v| number(&v).to_owned()).ok_or("the core Atrous ships doesn't run")?;
     let exe = status.get("exe").and_then(|v| v.as_str()).map(PathBuf::from);
-    if !needs_handover(&have, &want, exe.as_deref()) {
+    // Reinstalled at the same version (a build from source, a reinstall): the
+    // core still runs the old code. On Windows it even reports the new path,
+    // since a process keeps its path after its folder is moved aside.
+    let replaced = exe.as_deref().is_some_and(|e| same_path(e, &ours))
+        && replaced_since_start(
+            std::fs::metadata(&ours).and_then(|m| m.modified()).ok(),
+            status.get("uptime_ms").and_then(|v| v.as_u64()),
+            std::time::SystemTime::now(),
+        );
+    if !needs_handover(&have, &want, exe.as_deref()) && !replaced {
         return Ok(None);
     }
     tracing::info!("atrous-core {have} ({}) hands over to the bundled {want}", exe.as_deref().map(|e| e.display().to_string()).unwrap_or_else(|| "where it runs is unknown".into()));
@@ -421,6 +450,27 @@ mod tests {
         assert!(!needs_handover("0.3.0", "0.2.0", Some(&theirs)), "never back to an older core");
         assert!(shipped_with_atrous(Path::new("/Applications/Atrous.app/Contents/Helpers/Atrous Core.app/Contents/MacOS/atrous-core")));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_core_reinstalled_at_its_version_after_it_started_hands_over() {
+        use std::time::{Duration, SystemTime};
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let hour = Duration::from_secs(3600);
+        // Started a day ago, the file written an hour ago: old code runs.
+        assert!(replaced_since_start(Some(now - hour), Some(24 * 3_600_000), now));
+        // Started after the file was written: it runs that file.
+        assert!(!replaced_since_start(Some(now - 2 * hour), Some(3_600_000), now));
+        // Written as it started (the clocks a moment apart): no restart.
+        assert!(!replaced_since_start(Some(now - hour + Duration::from_millis(500)), Some(3_600_000), now));
+        // Nothing known: no restart.
+        assert!(!replaced_since_start(None, Some(3_600_000), now));
+        assert!(!replaced_since_start(Some(now), None, now));
+        assert!(same_path(Path::new("/opt/atrous/atrous-core"), Path::new("/opt/atrous/atrous-core")));
+        assert!(!same_path(Path::new("/opt/atrous/atrous-core"), Path::new("/opt/other/atrous-core")));
+        if cfg!(windows) {
+            assert!(same_path(Path::new(r"C:\Users\A\Programs\atrous\atrous-core.exe"), Path::new("c:/users/a/programs/atrous/atrous-core.exe")));
+        }
     }
 
     #[test]

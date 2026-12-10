@@ -11,8 +11,9 @@ README "The core and its upstreams"). `just build` (`scripts/build`,
 `scripts/build.ps1`) builds both and stages the core beside the app;
 `scripts/package` packs both into one archive per platform. The app uses the
 core beside its executable (macOS: `Contents/Helpers/Atrous Core.app`) first
-(`src/core_bin.rs`), and at start restarts a core running from elsewhere or
-older into it, the planned way (terminals kept). Keep
+(`src/core_bin.rs`), and at start restarts a core running from elsewhere,
+older, or older than its file (reinstalled at the same version) into it, the
+planned way (terminals kept). Keep
 `core/crates/atrous-core/Cargo.toml` at the app's version.
 
 If AGENTS.local.md exists, read it too: the maintainer's local rules.
