@@ -33,9 +33,9 @@ const PROMPTS = "agents.prompts"; // shared with Flow: address -> { app, questio
 const UNREPORTED = "agents.unreported"; // shared with Flow: address -> { key, name, status }
 
 // Tab id -> its name, for named tabs (an agent's tab is named after it: older builds' only clue).
-function tabNames() {
+function tabNames(sp = spaces()) {
   const m = new Map();
-  for (const s of spaces()) for (const c of s.tabs ?? []) if (c.named) m.set(c.id, c.name);
+  for (const s of sp) for (const c of s.tabs ?? []) if (c.named) m.set(c.id, c.name);
   return (id) => m.get(id) ?? null;
 }
 
@@ -231,10 +231,9 @@ export default class Spaces extends View {
 
   // Agents started in spaces that haven't reported (OSC 7501) yet, as agent-like rows: starting,
   // asking to trust their folder, or (OpenCode) never reporting, their status from their screen.
-  unreportedAgents() {
+  unreportedAgents(sp, ps) {
     const now = Date.now();
-    const tab = tabNames();
-    const ps = panes();
+    const tab = tabNames(sp);
     const out = [];
     for (const k of this.terms.values()) {
       if (T.reported(k)) continue;
@@ -265,22 +264,21 @@ export default class Spaces extends View {
     });
   }
 
-  // After a redraw (live data changed), once: what that change makes due.
-  afterRender(cx) {
+  // After a redraw (live data changed), once: what that change makes due, from what the redraw read.
+  afterRender(cx, sp, ps) {
     if (this.checkQueued) return;
     this.checkQueued = true;
     cx.spawn(async (cx) => {
       this.checkQueued = false;
-      this.checkNew(cx);
-      this.speeds(cx);
+      this.checkNew(cx, sp, ps);
+      this.speeds(cx, this.agentList, this.terms);
     });
   }
 
-  checkNew(cx) {
+  checkNew(cx, sp = spaces(), ps = panes()) {
     const now = Date.now();
-    const sp = spaces();
     for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
-    const due = this.due(now, sp, panes());
+    const due = this.due(now, sp, ps);
     if (due.size) this.refreshGit(due, cx);
     // A new space waits (at most 1.5 s) for its git to place it: draw again when that's up.
     const waiting = sp.filter((s) => !this.shown.has(s.id));
@@ -478,8 +476,7 @@ export default class Spaces extends View {
   }
 
   // Spaces in order, each worktree space moved under its main checkout's.
-  ordered() {
-    const sp = spaces(), ps = panes();
+  ordered(sp, ps) {
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null })).filter((r) => this.shown.has(r.w.id));
@@ -499,8 +496,8 @@ export default class Spaces extends View {
   }
 
   // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed) {
-    const rows = this.ordered();
+  grouped(t, collapsed, sp, ps) {
+    const rows = this.ordered(sp, ps);
     // Each space with its worktrees (the rows right after it marked `tree`) as one tree.
     const drawAll = (list) => {
       if (collapsed) return list.flatMap((r) => this.compact(r, t));
@@ -517,7 +514,7 @@ export default class Spaces extends View {
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
       return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
-        || spaces().some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
+        || sp.some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
     const loadingRow = m => div().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(8).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) return loading(null) && !rows.length ? [loadingRow(null)] : drawAll(rows);
@@ -581,10 +578,10 @@ export default class Spaces extends View {
       .when(g.behind > 0, (el) => el.child(div().flex_none().text_color(t.ansi1).child(`\u2193${g.behind}`)));
   }
 
-  speeds(cx) {
+  // list, terms: agents() and terminals() by address, as a redraw just read them.
+  speeds(cx, list = agents(), terms = new Map(terminals().map((k) => [k.address, k]))) {
     if (this.speedBusy) return;
-    const terms = new Map(terminals().map((k) => [k.address, k]));
-    const due = agents().filter((a) => !a.address.includes("/") && terms.get(a.address) && speedNeedsRefresh(a, terms.get(a.address)));
+    const due = list.filter((a) => !a.address.includes("/") && terms.get(a.address) && speedNeedsRefresh(a, terms.get(a.address)));
     if (!due.length) return;
     this.speedBusy = true;
     const shown = () => JSON.stringify(due.map((a) => peekSpeed(a.address) ?? null));
@@ -1160,7 +1157,8 @@ export default class Spaces extends View {
     if (changed) setShared("space.colors", kept);
     this.agentList = agents();
     this.terms = new Map(terminals().map((k) => [k.address, k]));
-    this.unreported = this.unreportedAgents();
+    const ps = panes(); // read once for this redraw: each read copies every pane
+    this.unreported = this.unreportedAgents(sp, ps);
     const asks = Object.fromEntries(this.unreported.filter((a) => a.prompt).map((a) => [a.address, { app: a.prompt.app, question: a.prompt.question, keys: a.prompt.keys }]));
     if (JSON.stringify(asks) !== JSON.stringify(shared(PROMPTS) ?? {})) setShared(PROMPTS, asks);
     const quiet = Object.fromEntries(this.unreported.map((a) => [a.address, { key: a.program?.key, name: a.title, status: a.status }]));
@@ -1185,7 +1183,7 @@ export default class Spaces extends View {
     this.msig = msig;
     this.wasActive = active;
     // Git (and tok/s) for what this redraw's data made due, once the redraw is done.
-    this.afterRender(cx);
+    this.afterRender(cx, sp, ps);
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
       // smart split: a pressed agent becomes a drag once the pointer moves or leaves the list
       .id("smart-split").on_mouse_move((e) => smartMove(this, e)).on_mouse_up("left", () => smartRelease(this))
@@ -1198,6 +1196,6 @@ export default class Spaces extends View {
           .on_click(() => addProject(sp.find((s) => s.active)?.machine)).child(svg("mods/workspace-chrome/plus.svg").size(14))))
       .child(v_flex().flex_1().min_h(0).px(8).pb(14).overflow_y_scrollbar().mode("always")
         .on_mouse_up("left", (_e, cx) => { this.pressed = null; cx.notify(); })
-        .children(this.grouped(t, collapsed)));
+        .children(this.grouped(t, collapsed, sp, ps)));
   }
 }
