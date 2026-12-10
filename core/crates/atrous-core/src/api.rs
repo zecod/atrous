@@ -763,7 +763,11 @@ fn require_invite_network(
     let denied = || RpcError::new("denied", format!("{action} from this core's console or a live network admin"), "");
     let peer = if from_afar(core) { Some(core.peer.filter(|p| p.is_live_admin()).ok_or_else(denied)?) } else { None };
     let net = core.network().ok_or_else(|| {
-        RpcError::new("unavailable", "this core is not connected to a network", "atc login, atc join, or atc network new")
+        RpcError::new(
+            "unavailable",
+            "this core is not connected to a network",
+            "atc login, atc join, or atc network new",
+        )
     })?;
     if peer.is_some_and(|p| !p.same_network(&net)) {
         return Err(denied());

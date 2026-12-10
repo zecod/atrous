@@ -2,9 +2,9 @@
 
 mod common;
 
+use atrous_core::wire;
 use common::framed::Viewer;
 use common::*;
-use atrous_core::wire;
 use serde_json::{Value, json};
 
 /// A local core with `rohan` added (reconnects within 200 ms in tests).
