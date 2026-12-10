@@ -109,7 +109,7 @@ export default class SnapSplit extends View {
       this.tree = await readTabTree(this.tab).catch(() => null);
       cx.notify();
     });
-    cx.timer.every(1000, () => {
+    cx.timer.every(1000, (cx) => {
       if (!this.moving && Date.now() - this.seen > IDLE_MS) { trace("cancel: no pointer news"); this.dismiss(cx); }
     });
   }
