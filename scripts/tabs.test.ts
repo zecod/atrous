@@ -38,7 +38,7 @@ const values: Record<string, unknown> = {
   window: () => null, shared: () => null, layout: () => null, settings: () => ({ zoom: 1 }),
   localStorage: { getItem: (key: string) => store[key] ?? null, setItem(key: string, value: string) { store[key] = value; } },
 };
-const Tabs = new Function(...Object.keys(values), source.replace(/^import .*;\n/gm, "").replace("export default class Tabs", "return class Tabs"))(...Object.values(values));
+const Tabs = new Function(...Object.keys(values), source.replace(/^import .*;\r?\n/gm, "").replace("export default class Tabs", "return class Tabs"))(...Object.values(values));
 
 let now = 1_000_000;
 function wheel() {
@@ -108,7 +108,7 @@ test("each wheel notch switches one tab", () => {
   expect(commands).toEqual(["tab.next", "tab.next", "tab.prev"]);
 });
 
-const label = new Function("View", `${source.replace(/^import .*;\n/gm, "").replace("export default class Tabs", "class Tabs")}; return label;`)(class {});
+const label = new Function("View", `${source.replace(/^import .*;\r?\n/gm, "").replace("export default class Tabs", "class Tabs")}; return label;`)(class {});
 
 const claude = { program: { name: "Claude Code", key: "claude", agent: true }, title: "my-task" };
 
@@ -122,7 +122,7 @@ test("opening an agent from the + menu leaves the tab label free to follow the s
       launches.push(args);
     },
   };
-  const Menu = new Function(...Object.keys(globals), menuSource.replace(/^import .*;\n/gm, "").replace("export default class NewMenu", "return class NewMenu"))(...Object.values(globals));
+  const Menu = new Function(...Object.keys(globals), menuSource.replace(/^import .*;\r?\n/gm, "").replace("export default class NewMenu", "return class NewMenu"))(...Object.values(globals));
   const menu = new Menu();
   menu.agents = [{ ...claude.program, run: ["claude"], installed: true }];
   const root: Element = menu.render();
@@ -201,7 +201,7 @@ function sheetTabs(tabIds: string[], hidden?: string[]) {
     globalThis: { window: { paint_path: element } },
     SIDEBAR: { id: "sidebar" }, findNode: () => null, rememberWidth() {}, sidebarMode: () => "rail",
   };
-  const SheetTabs = new Function(...Object.keys(globals), sheetSource.replace(/^import .*;\n/gm, "").replace("export default class Tabs", "return class Tabs"))(...Object.values(globals));
+  const SheetTabs = new Function(...Object.keys(globals), sheetSource.replace(/^import .*;\r?\n/gm, "").replace("export default class Tabs", "return class Tabs"))(...Object.values(globals));
   const view = new SheetTabs();
   const pending = new Set<() => void>();
   const cx = {

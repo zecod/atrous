@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 
 async function harness(mod: string, values: Record<string, string>) {
   const source = (await readFile(new URL(`../defaults/mods/${mod}/main.js`, import.meta.url), "utf8"))
-    .replace(/^import .*;\n/gm, "").replace(/export default class (\w+)/, "class $1").replace(/^export /gm, "");
+    .replace(/^import .*;\r?\n/gm, "").replace(/export default class (\w+)/, "class $1").replace(/^export /gm, "");
   const name = { agents: "Agents", spaces: "Spaces", tabs: "Tabs" }[mod]!;
   const data = new Map(Object.entries(values));
   const globals = {

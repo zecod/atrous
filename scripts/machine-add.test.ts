@@ -31,7 +31,7 @@ function setup(result: any) {
       return { code: 0, stdout: JSON.stringify({ machines }) };
     },
   };
-  const MachineAdd = new Function(...Object.keys(values), source.replace(/^import .*;\n/gm, "").replace("export default class MachineAdd", "return class MachineAdd"))(...Object.values(values));
+  const MachineAdd = new Function(...Object.keys(values), source.replace(/^import .*;\r?\n/gm, "").replace("export default class MachineAdd", "return class MachineAdd"))(...Object.values(values));
   const view = new MachineAdd();
   const cx = {
     notify() {}, focus_handle() {}, spawn(fn: any) { task = fn(cx); },
