@@ -6,7 +6,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { binding, chooseAccount, quotaMessage, codexRecord, claudeRecord, claudeQuotaRecord, resumeArgs, CONTINUE, FRESH_MS } from "../fedra/home/accounts/handoff.mjs";
-import { supervise, codexSession, invocation, exactResume } from "../fedra/home/accounts/launch.mjs";
+import { supervise, codexSession, invocation, exactResume, claudeModel, pruneRuns } from "../fedra/home/accounts/launch.mjs";
 const id = "019a0000-0000-7000-8000-000000000001";
 const now = Date.now();
 const state = () => ({ active: { codex: "paid" }, auto: { enabled: true, resume: true, threshold: 95 }, accounts: ["paid", "free", "third"].map(id => ({ tool: "codex", id })) });
@@ -47,11 +47,55 @@ test("a handoff goes where the usage card would switch: fresh numbers first, the
 test("monthly limits bind; failed accounts cannot ping-pong before verified reset", () => {
   assert.equal(binding("codex", { rows: [{ pct: 10 }, { pct: 100, kind: "monthly" }] }, "", now).blocked, true);
   assert.equal(binding("claude", { rows: [{ pct: 100, kind: "model", label: "Opus" }, { pct: 15 }] }, "sonnet", now).pct, 15);
-  assert.equal(binding("claude", { rows: [{ pct: 100, kind: "model", label: "Opus" }] }, "", now).blocked, true);
+  assert.equal(binding("claude", { rows: [{ pct: 100, kind: "model", label: "Opus" }] }, "claude-opus-4-5", now).blocked, true);
   const failed = new Map([["free", { resets: now - 1000 }]]);
   assert.equal(chooseAccount(state(), { "codex:free": entry(5) }, "codex", "paid", failed, "", now).id, "free");
   failed.set("free", { resets: null });
   assert.equal(chooseAccount(state(), { "codex:free": entry(5) }, "codex", "paid", failed), null);
+});
+
+// A weekly limit of one model (Fable) binds only a session that runs that model. The launcher
+// applied it to a session whose model it didn't know, so a Fable limit kept an Opus agent from
+// moving to an account with room; the usage card (accounts-core.js) never did.
+test("a model's own limit binds only that model; an unknown model has the shared limits", () => {
+  const fableFull = { login: "in", at: now, rows: [{ kind: "week", label: "Week", pct: 20, resets: now + 3600_000 }, { kind: "model", label: "Fable", pct: 100, resets: now + 3600_000 }] };
+  assert.equal(binding("claude", fableFull, "", now).blocked, false, "unknown: the week (20%)");
+  assert.equal(binding("claude", fableFull, "", now).pct, 20);
+  assert.equal(binding("claude", fableFull, "claude-fable-5-1", now).blocked, true);
+  assert.equal(binding("claude", fableFull, "claude-opus-4-5", now).pct, 20);
+  const s = { active: { claude: "paid" }, auto: { enabled: true, resume: true, threshold: 95 }, accounts: [{ tool: "claude", id: "paid" }, { tool: "claude", id: "free" }] };
+  assert.equal(chooseAccount(s, { "claude:free": fableFull }, "claude", "paid", new Map(), "", now)?.id, "free");
+  assert.equal(chooseAccount(s, { "claude:free": fableFull }, "claude", "paid", new Map(), "claude-opus-4-5", now)?.id, "free");
+  assert.equal(chooseAccount(s, { "claude:free": fableFull }, "claude", "paid", new Map(), "claude-fable-5-1", now), null);
+  // The card reads the same rule.
+  return accountsCore().then(core => {
+    assert.equal(core.binding("claude", fableFull, "").reached, false);
+    assert.equal(core.binding("claude", fableFull, "claude-fable-5-1").reached, true);
+  });
+});
+
+test("the launcher learns a Claude Code session's model from its replies, then how it was started", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-model-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const config = path.join(root, "config"), cwd = path.join(root, "repo"), transcript = path.join(root, "t.jsonl");
+  await fs.mkdir(path.join(cwd, ".claude"), { recursive: true }); await fs.mkdir(config);
+  const reply = (model, extra = {}) => JSON.stringify({ type: "assistant", sessionId: id, message: { model, content: [] }, ...extra });
+  // Its last reply's model, not a subagent's, nor the quota error's "<synthetic>" one.
+  await fs.writeFile(transcript, [reply("claude-opus-4-5"), reply("claude-fable-5-1"), reply("claude-haiku-4-5", { isSidechain: true }), reply("<synthetic>", { isApiErrorMessage: true })].join("\n") + "\n");
+  const base = { transcript, args: [], env: {}, config, cwd };
+  assert.equal(await claudeModel(base), "claude-fable-5-1");
+  // No reply yet: --model, then ANTHROPIC_MODEL, then settings (local, project, the account's).
+  await fs.writeFile(transcript, reply("<synthetic>", { isApiErrorMessage: true }) + "\n");
+  await fs.writeFile(path.join(config, "settings.json"), JSON.stringify({ model: "sonnet" }));
+  assert.equal(await claudeModel(base), "sonnet");
+  await fs.writeFile(path.join(cwd, ".claude", "settings.json"), JSON.stringify({ model: "opus" }));
+  assert.equal(await claudeModel(base), "opus");
+  await fs.writeFile(path.join(cwd, ".claude", "settings.local.json"), JSON.stringify({ model: "fable" }));
+  assert.equal(await claudeModel(base), "fable");
+  assert.equal(await claudeModel({ ...base, env: { ANTHROPIC_MODEL: "claude-opus-4-5" } }), "claude-opus-4-5");
+  assert.equal(await claudeModel({ ...base, args: ["--model", "haiku"], env: { ANTHROPIC_MODEL: "x" } }), "haiku");
+  assert.equal(await claudeModel({ ...base, args: ["--model=haiku"] }), "haiku");
+  assert.equal(await claudeModel({ transcript: path.join(root, "none.jsonl"), args: [], env: {}, config: path.join(root, "none"), cwd: path.join(root, "none") }), "", "unknown");
 });
 
 test("only confirmed quota errors trigger; warning thresholds and generic 429 do not", () => {
@@ -241,6 +285,31 @@ test("refreshing an account's copies survives a file held open for a moment (ant
   assert.deepEqual((await fs.readdir(dir)).filter(n => n.endsWith(".tmp")), []);
 });
 
+test("launch folders of finished runs go; those in use or recent stay", async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-runs-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const gone = 2 ** 22 + 12345; // no such process
+  const run = async (name, owner, ageDays = 0) => {
+    const dir = path.join(root, name);
+    await fs.mkdir(dir);
+    await fs.writeFile(path.join(dir, "events.jsonl"), "{}\n");
+    if (owner !== undefined) await fs.writeFile(path.join(dir, "owner.json"), JSON.stringify({ pid: owner }));
+    const then = new Date(Date.now() - ageDays * 86_400_000);
+    for (const f of await fs.readdir(dir)) await fs.utimes(path.join(dir, f), then, then);
+    await fs.utimes(dir, then, then);
+    return dir;
+  };
+  await run("run-ended", gone);                   // its launcher is gone (killed with its terminal)
+  await run("run-live", process.pid, 40);         // its launcher runs, however old
+  await run("run-mine", gone);                    // the current run
+  await run("run-oldkind", undefined, 4);         // an older launcher's, untouched 4 days
+  await run("run-oldkind-recent", undefined, 1);  // an older launcher's, used yesterday
+  await fs.mkdir(path.join(root, "notes"));       // not a run
+  await pruneRuns(root, { keep: path.join(root, "run-mine") });
+  assert.deepEqual((await fs.readdir(root)).sort(), ["notes", "run-live", "run-mine", "run-oldkind-recent"]);
+  assert.deepEqual(await pruneRuns(path.join(root, "nowhere")), 0, "no folder: nothing to do");
+});
+
 async function fixture(t, tool, mode = "handoff") {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-handoff-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
@@ -250,9 +319,18 @@ async function fixture(t, tool, mode = "handoff") {
   // unsynced: refreshing the account's copies of the main settings fails (a file held open).
   await fs.writeFile(path.join(accounts, "profile.mjs"), mode === "unsynced" ? "process.exitCode = 1;" : "process.exitCode = 0;");
   await fs.writeFile(path.join(accounts, "state.json"), JSON.stringify({ active: { [tool]: "paid" }, auto: { enabled: true, resume: mode !== "disabled" }, accounts: [{ tool, id: "paid", dir: paid }, { tool, id: "free", dir: free }] }));
-  await fs.writeFile(path.join(accounts, "usage.json"), JSON.stringify({ [`${tool}:paid`]: entry(100), ...(["unavailable", "recovered"].includes(mode) ? {} : { [`${tool}:free`]: entry(0) }) }));
+  // opus / fable: the session's replies come from that model; the free account has room except
+  // on Fable's own weekly limit.
+  const fableFull = { login: "in", at: now, rows: [{ kind: "week", label: "Week", pct: 0, resets: now + 3600_000 }, { kind: "model", label: "Fable", pct: 100, resets: now + 3600_000 }] };
+  const freeUsage = ["opus", "fable"].includes(mode) ? fableFull : entry(0);
+  await fs.writeFile(path.join(accounts, "usage.json"), JSON.stringify({ [`${tool}:paid`]: entry(100), ...(["unavailable", "recovered"].includes(mode) ? {} : { [`${tool}:free`]: freeUsage }) }));
+  // Launch folders a killed launcher left behind: they go at the next launch.
+  const runs = path.join(root, "data", "account-runs");
+  await fs.mkdir(path.join(runs, "run-killed"), { recursive: true });
+  await fs.writeFile(path.join(runs, "run-killed", "owner.json"), JSON.stringify({ pid: 2 ** 22 + 12345 }));
   // relabel: a conversation in the terminal's own folder (the others run in a worktree).
-  const env = { ...process.env, ATC_TERMINAL_ID: "fixture:1", FIXTURE_TOOL: tool, FIXTURE_ROOT: root, FIXTURE_MODE: mode, FIXTURE_CWD: mode === "relabel" ? process.cwd() : worktree };
+  const env = { ...process.env, ATC_TERMINAL_ID: "fixture:1", FIXTURE_TOOL: tool, FIXTURE_ROOT: root, FIXTURE_MODE: mode, FIXTURE_CWD: mode === "relabel" ? process.cwd() : worktree,
+    FIXTURE_MODEL: { opus: "claude-opus-4-5", fable: "claude-fable-5-1" }[mode] ?? "" };
   const resume = ["powershell.exe", "-NoExit", "-Command", `& 'C:\\x\\${tool}.ps1' ${tool === "codex" ? "'resume' '--last'" : "'--continue'"}`];
   for (const key of ["OPENAI_API_KEY", "CODEX_API_KEY", "CODEX_ACCESS_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX"]) delete env[key];
   // A key for a different provider must not disable this tool's OAuth-account handoff.
@@ -286,7 +364,18 @@ async function fixture(t, tool, mode = "handoff") {
   assert.equal(labels.find(l => l?.startsWith("atrous.own-turn=")), "atrous.own-turn=");
   // A conversation in another folder than the terminal's keeps the app's own resume form.
   if (mode !== "relabel") assert.equal(labels.some(l => l?.startsWith("atrous.resume=")), false);
-  if (mode === "stubborn") {
+  // The CLI knows its account (its agent team's panes carry it), and no launch folder is left.
+  for (const start of rows.filter(r => r.type === "start")) assert.equal(start.account, `${tool}:${start.home === free ? "free" : "paid"}`);
+  assert.deepEqual(await fs.readdir(runs), []);
+  if (mode === "opus") {
+    // An Opus session isn't held to Fable's limit: it moves to the account with room.
+    const starts = rows.filter(r => r.type === "start");
+    assert.equal(starts.length, 2); assert.equal(starts[1].home, free);
+  } else if (mode === "fable") {
+    // A Fable session is: that account has no room for it, so it waits.
+    assert.equal(rows.filter(r => r.type === "start").length, 1); assert.equal(keys, 0);
+    assert.ok(labels.some(l => l?.includes('"phase":"waiting"')));
+  } else if (mode === "stubborn") {
     // Its CLI ignores the exit keys (a dialog open, text in its input): ended, then resumed.
     const starts = rows.filter(r => r.type === "start");
     assert.equal(starts.length, 2); assert.equal(keys, 2);
@@ -328,6 +417,9 @@ for (const tool of ["codex", "claude"]) {
   for (const mode of ["manual", "transient", "unavailable", "disabled"]) test(`${tool}: ${mode} never restarts`, { timeout: 15_000 }, t => fixture(t, tool, mode));
   test(`${tool}: a CLI that ignores the exit keys is ended and resumed on the next account`, { timeout: 20_000 }, t => fixture(t, tool, "stubborn"));
   test(`${tool}: an agent whose own account has room again is not moved when another account frees up`, { timeout: 20_000 }, t => fixture(t, tool, "recovered"));
+  if (tool === "claude") for (const mode of ["opus", "fable"]) {
+    test(`claude: a ${mode} session meets only the limits of its own model when it moves`, { timeout: 20_000 }, t => fixture(t, tool, mode));
+  }
   test(`${tool}: an account whose settings copies can't be refreshed still starts and resumes`, { timeout: 20_000 }, t => fixture(t, tool, "unsynced"));
   test(`${tool}: the terminal comes back after a reboot on its exact conversation`, { timeout: 15_000 }, t => fixture(t, tool, "relabel"));
 }

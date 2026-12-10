@@ -34,7 +34,9 @@ on another linked account after a confirmed quota error. The warning threshold
 does not interrupt work. Claude Code requires 2.1.318 or newer; unsupported launch
 modes keep their original behavior. Manual exits never trigger a handoff; a CLI that
 ignores its exit keys during a handoff is ended before the resume. An agent whose own
-account shows room again after the error stays on it. Settings > Accounts offers
+account shows room again after the error stays on it. A model's own weekly limit binds
+only a session known to run that model (its replies, `--model`, settings); otherwise only
+the limits all models share. Settings > Accounts offers
 Reconnect for an account whose login expired or was refused; it changes only that account.
 The terminal's `atrous-account` label follows its current account; the JSON label
 `atrous.account.handoff` reports `switching`, `waiting` or `resumed`. Once its session is
@@ -43,7 +45,8 @@ own conversation.
 
 A Claude Code lead started there that spawns an agent team (agent teams enabled) gets
 each teammate as a pane of its tab, the lead left and teammates stacked right; the
-teammates' terminals carry `atrous.lead`, `atrous.teammate` and `atrous.color`. A
+teammates' terminals carry `atrous.lead`, `atrous.teammate`, `atrous.color` and the lead's
+`atrous-account` (they run on the lead's account). A
 Claude Code waiting at its prompt shows idle while its teammates or background subagents work
 (`atrous.own-turn=idle`; `atc` alone still reports it working, as Claude Code does); a lead
 rings once for its team, teammates only when they need the person. A teammate ends when its

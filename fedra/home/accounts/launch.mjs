@@ -319,7 +319,41 @@ async function emitHook() {
   if (!UUID.test(p.session_id ?? "") || p.agent_id) return;
   const record = { hook_event_name: p.hook_event_name, session_id: p.session_id, cwd: p.cwd, transcript_path: p.transcript_path, model: p.model,
     error: p.error, quota: quotaMessage(p.last_assistant_message) || quotaMessage(p.error_details) };
-  await fs.appendFile(file, JSON.stringify(record) + "\n", { mode: 0o600 });
+  // A launch folder pruned under a launcher that was killed: nothing listens, and no hook error.
+  await fs.appendFile(file, JSON.stringify(record) + "\n", { mode: 0o600 }).catch(() => {});
+}
+
+const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+
+/**
+ * data/account-runs/run-*: each monitored launch's private folder (hook events, Claude Code's
+ * settings, Codex's log), removed when its launcher ends. A launcher killed with its terminal (the
+ * app closed, a reboot) leaves its folder behind. At each launch, a folder goes when its launcher
+ * is gone (owner.json: its process id), or, from launchers older than that file, once nothing in
+ * it changed for 3 days; `keep` and folders in use stay. How many went.
+ */
+export async function pruneRuns(root, { keep = null, now = Date.now(), isAlive = alive } = {}) {
+  let names;
+  try { names = await fs.readdir(root, { withFileTypes: true }); } catch { return 0; }
+  let removed = 0;
+  for (const entry of names) {
+    if (!entry.isDirectory() || !entry.name.startsWith("run-")) continue;
+    const dir = path.join(root, entry.name);
+    if (keep && sameDir(dir, keep, process.platform)) continue;
+    const owner = await readJson(path.join(dir, "owner.json"));
+    let finished;
+    if (Number.isInteger(owner?.pid)) finished = owner.pid !== process.pid && !isAlive(owner.pid);
+    else {
+      let newest = 0;
+      for (const f of [dir, ...(await fs.readdir(dir).catch(() => [])).map(n => path.join(dir, n))]) {
+        newest = Math.max(newest, (await fs.stat(f).catch(() => null))?.mtimeMs ?? 0);
+      }
+      finished = now - newest > 3 * 86_400_000;
+    }
+    // A file still held open (Windows: a CLI's log) keeps its folder.
+    if (finished && await fs.rm(dir, { recursive: true }).then(() => true, () => false)) removed++;
+  }
+  return removed;
 }
 
 async function claudeQuota(session, home) {
@@ -343,6 +377,36 @@ async function claudeQuota(session, home) {
   } catch {}
   finally { await handle?.close(); }
   return false;
+}
+
+/**
+ * The model a Claude Code session runs, for the limits that bind it (a model's own weekly limit
+ * binds only that model): its last reply's model in the transcript (what /model picked too), else
+ * how it was started: --model, ANTHROPIC_MODEL, then settings (the project's local and shared, the
+ * account's). "" when nothing says: then only the limits all models share apply.
+ */
+export async function claudeModel({ transcript, args = [], env = {}, config, cwd }) {
+  let handle;
+  try {
+    handle = await fs.open(transcript, "r");
+    const { size } = await handle.stat(), n = Math.min(256_000, size), buffer = Buffer.alloc(n);
+    await handle.read(buffer, 0, n, size - n);
+    for (const line of buffer.toString("utf8").split("\n").reverse()) {
+      let row; try { row = JSON.parse(line); } catch { continue; }
+      const model = row?.message?.model;
+      if (row?.type === "assistant" && !row.isSidechain && !row.agentId && typeof model === "string" && model && !model.startsWith("<")) return model;
+    }
+  } catch {} finally { await handle?.close(); }
+  for (let i = 0; i < args.length; i++) {
+    if (args[i] === "--model" && args[i + 1]) return args[i + 1];
+    if (args[i].startsWith("--model=")) return args[i].slice(8);
+  }
+  if (env.ANTHROPIC_MODEL) return env.ANTHROPIC_MODEL;
+  for (const file of [path.join(cwd ?? "", ".claude", "settings.local.json"), path.join(cwd ?? "", ".claude", "settings.json"), path.join(config ?? "", "settings.json")]) {
+    const model = (await readJson(file))?.model;
+    if (typeof model === "string" && model) return model;
+  }
+  return "";
 }
 
 export async function supervise({ tool, command, args, accounts = HERE, env = process.env, interactive = Boolean(process.stdin.isTTY), executor, control, grace = 8000 }) {
@@ -389,7 +453,8 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         console.log(`Atrous account: ${title(account)}`);
       }
       await label("atrous-account", `${tool}:${account.id}`);
-      const childEnv = { ...env, [VAR[tool]]: home };
+      // ATROUS_ACCOUNT: its agent team's panes (tmux.mjs) take the lead's account label.
+      const childEnv = { ...env, [VAR[tool]]: home, ATROUS_ACCOUNT: `${tool}:${account.id}` };
       const pinnedAuth = tool === "codex"
         ? env.OPENAI_API_KEY || env.CODEX_API_KEY || env.CODEX_ACCESS_TOKEN
         : env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.CLAUDE_CODE_USE_BEDROCK || env.CLAUDE_CODE_USE_VERTEX;
@@ -408,9 +473,11 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
       let privateDir, inputArgs = launchArgs, reader;
       if (canMonitor) {
         const root = path.join(path.dirname(accounts), "data/account-runs");
+        if (generation === 0) await pruneRuns(root).catch(() => {});
         await fs.mkdir(root, { recursive: true });
         privateDir = await fs.mkdtemp(path.join(root, "run-"));
         await fs.chmod(privateDir, 0o700).catch(() => {});
+        await fs.writeFile(path.join(privateDir, "owner.json"), JSON.stringify({ pid: process.pid })).catch(() => {});
         childEnv.ATROUS_ACCOUNT_EVENTS = path.join(privateDir, "events.jsonl");
         if (tool === "codex") {
           inputArgs = [...launchArgs, "-c", `log_dir=${JSON.stringify(privateDir)}`];
@@ -460,7 +527,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         } else if (ownLabel === null && !exited) { ownLabel = ""; await label("atrous.own-turn", ""); }
         if (reader) {
           const snapshot = await usage();
-          const blocked = binding(tool, snapshot?.[`${tool}:${account.id}`]).blocked;
+          const blocked = binding(tool, snapshot?.[`${tool}:${account.id}`], session?.model).blocked;
           for (const raw of await reader.read()) {
             let record;
             if (tool === "codex") record = codexRecord(raw.replace(/\x1b\[[0-9;]*m/g, ""), null);
@@ -501,15 +568,18 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         if (quota && session && (tool === "codex" || await claudeQuota(session, home))) {
           st = await state(); const snapshot = await usage();
           const model = quota.model || session.model;
+          // The limits that bind this session: a model's own limit only when it runs that model.
+          quota.limitModel ??= model || (tool === "claude" ? await claudeModel({ transcript: session.transcript, args: launchArgs, env, config: home, cwd: session.cwd }) : "");
+          const limitModel = quota.limitModel;
           // Its own account has room again (a check since the error says so): it stays, and
           // another account freeing up (a login, a reset) never moves it.
-          if (recovered(tool, snapshot?.[`${tool}:${account.id}`], quota.at, model, st?.auto?.threshold)) {
+          if (recovered(tool, snapshot?.[`${tool}:${account.id}`], quota.at, limitModel, st?.auto?.threshold)) {
             quota = null;
             if (announced) { announced = false; await label("atrous.account.handoff", ""); }
             await sleep(500);
             continue;
           }
-          const next = chooseAccount(st, snapshot, tool, account.id, failed, model);
+          const next = chooseAccount(st, snapshot, tool, account.id, failed, limitModel);
           if (next && await valid(next)) {
             const resumed = resumeArgs(tool, args, session.id, session.cwd, model);
             if (resumed && !exited && !stopped) {
@@ -518,7 +588,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
               const stillLinked = latest?.accounts?.some(a => a.tool === tool && a.id === next.id && a.dir === next.dir && !a.pending);
               if (!stillLinked || latest.auto?.enabled === false || latest.auto?.resume === false) { await sleep(500); continue; }
               if (exited || stopped) break;
-              failed.set(account.id, { at: Date.now(), resets: binding(tool, snapshot?.[`${tool}:${account.id}`], model).resets });
+              failed.set(account.id, { at: Date.now(), resets: binding(tool, snapshot?.[`${tool}:${account.id}`], limitModel).resets });
               await label("atrous.account.handoff", JSON.stringify({ id: `${runId}-${currentGeneration}`, phase: "switching", tool, from: account.id, to: next.id, name: title(next) }));
               if (exited || stopped) break;
               // Use the TUI's exit shortcut. Ctrl+C can reach the parent Node/npm shim when

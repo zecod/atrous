@@ -11,7 +11,7 @@ const sessionCwd = env.FIXTURE_CWD || process.cwd();
 const resumed = args.includes(tool === "codex" ? "resume" : "--resume");
 const id = "019a0000-0000-7000-8000-000000000001", other = "019a0000-0000-7000-8000-000000000002";
 const record = row => fs.appendFile(path.join(root, "runs.jsonl"), JSON.stringify(row) + "\n");
-await record({ type: "start", home, args, resumed, cwd: process.cwd() });
+await record({ type: "start", home, args, resumed, cwd: process.cwd(), account: env.ATROUS_ACCOUNT });
 if (tool === "claude") {
   // Claude Code's live registry: <config>/sessions/<pid>.json, with its messaging name.
   await fs.mkdir(path.join(home, "sessions"), { recursive: true });
@@ -32,7 +32,9 @@ if (tool === "codex") {
 } else {
   const transcript = path.join(home, "projects", "fixture", `${id}.jsonl`);
   await fs.mkdir(path.dirname(transcript), { recursive: true });
-  await fs.writeFile(transcript, JSON.stringify({ type: "assistant", sessionId: id, error: "rate_limit", isApiErrorMessage: true, message: { content: [{ type: "text", text: message }] } }) + "\n");
+  // FIXTURE_MODEL: a reply from that model first (its messages name the model they came from).
+  const reply = env.FIXTURE_MODEL ? JSON.stringify({ type: "assistant", sessionId: id, message: { model: env.FIXTURE_MODEL, stop_reason: "tool_use", content: [] } }) + "\n" : "";
+  await fs.writeFile(transcript, reply + JSON.stringify({ type: "assistant", sessionId: id, error: "rate_limit", isApiErrorMessage: true, message: { model: "<synthetic>", content: [{ type: "text", text: message }] } }) + "\n");
   const file = args[args.indexOf("--settings") + 1];
   if (file) {
     const settings = JSON.parse(await fs.readFile(file, "utf8"));
@@ -46,7 +48,7 @@ if (tool === "codex") {
 }
 if (!resumed && !["manual", "relabel", "transient", "unavailable", "disabled"].includes(env.FIXTURE_MODE)) {
   // stubborn: a CLI that doesn't take the exit keys; recovered: one nobody stops, ending by itself.
-  for (let i = 0; i < (env.FIXTURE_MODE === "recovered" ? 40 : 150); i++) {
+  for (let i = 0; i < (["recovered", "fable"].includes(env.FIXTURE_MODE) ? 40 : 150); i++) {
     if (env.FIXTURE_MODE !== "stubborn") try { await fs.access(path.join(root, "stop")); break; } catch {}
     await new Promise(r => setTimeout(r, 100));
   }
