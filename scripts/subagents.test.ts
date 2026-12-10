@@ -15,21 +15,23 @@ let transcripts: any[] = [];
 let procs: number[][] = []; // [pid, ppid] of every process, for the process listing
 let listings = 0;
 let slow: Promise<void> | null = null; // a listing that takes a while (a busy Windows: seconds)
+let helped: any = null; // what speed.js's node helper answers (else the transcripts)
 mock.module("atrous", () => ({
   appHome: () => "",
   home: () => HOME,
   core: async () => ({ code: 1, stdout: "" }),
   exec: async (cmd: string) => {
-    if (cmd !== "powershell.exe" && cmd !== "ps") return { code: 0, stdout: JSON.stringify({ files: transcripts }) };
+    if (cmd !== "powershell.exe" && cmd !== "ps") return { code: 0, stdout: JSON.stringify(helped ?? { files: transcripts }) };
     listings++;
     if (slow) await slow;
-    // Windows: pid ppid created-ms name; elsewhere: pid ppid elapsed-s name.
+    // Windows: pid ppid created-ms name; elsewhere: pid ppid elapsed-s name. 4xx: Codex.
     const created = (pid: number) => (cmd === "ps" ? 600 - pid : Date.now() - 600_000 + pid);
-    return { code: 0, stdout: procs.map(([pid, ppid]) => `${pid} ${ppid} ${created(pid)} ${pid === 100 ? "node" : "claude"}`).join("\n") };
+    const name = (pid: number) => (pid === 100 ? "node" : pid >= 400 && pid < 500 ? "codex" : "claude");
+    return { code: 0, stdout: procs.map(([pid, ppid]) => `${pid} ${ppid} ${created(pid)} ${name(pid)}`).join("\n") };
   },
 }));
 const SA = await import("../fedra/home/mods/my-spaces/subagents.js");
-const { claudeSession } = await import("../fedra/home/mods/my-spaces/speed.js");
+const { claudeSession, lastTurnSpeed } = await import("../fedra/home/mods/my-spaces/speed.js");
 
 test("subagents of an earlier Claude Code process aren't running", async () => {
   const dir = mkdtempSync(join(tmpdir(), "atrous-subagents-")).replace(/\\/g, "/");
@@ -103,6 +105,30 @@ test("agents asked about while a slow process listing runs share it", async () =
     setSystemTime();
   }
 });
+
+test("a Codex agent's turns cost one process listing, and another when its Codex exits", async () => {
+  procs = [[400, 1], [401, 400]]; // a terminal (400) running Codex (401)
+  let now = Date.now() + 600_000; // past the earlier tests' listings
+  const later = () => setSystemTime(new Date((now += 31_000)));
+  const agent = (turn: number) => ({ address: "t40", app: "codex", status: turn % 2 ? "done" : "idle" });
+  const term = (turn: number) => ({ address: "t40", pid: 400, cwd: "/work", report: { app: "codex" }, turn });
+  try {
+    later();
+    const before = listings;
+    for (let turn = 1; turn <= 4; turn++) {
+      later();
+      expect(await lastTurnSpeed(agent(turn), term(turn))).toBe(null); // (no rollout in this test)
+    }
+    expect(listings - before).toBe(1);
+    helped = { gone: true }; // Codex exited: listed again (once, even if this one is gone too)
+    later();
+    expect(await lastTurnSpeed(agent(5), term(5))).toBe(null);
+    expect(listings - before).toBe(2);
+  } finally {
+    helped = null;
+    setSystemTime();
+  }
+}, 30_000); // (seconds when a build loads the machine)
 
 test("the sidebar asks git again when refs move, not when the index or objects do", () => {
   // my-spaces/main.js imports the app's UI kit: only its refsMoved, from the source.
