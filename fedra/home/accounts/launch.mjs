@@ -319,7 +319,41 @@ async function emitHook() {
   if (!UUID.test(p.session_id ?? "") || p.agent_id) return;
   const record = { hook_event_name: p.hook_event_name, session_id: p.session_id, cwd: p.cwd, transcript_path: p.transcript_path, model: p.model,
     error: p.error, quota: quotaMessage(p.last_assistant_message) || quotaMessage(p.error_details) };
-  await fs.appendFile(file, JSON.stringify(record) + "\n", { mode: 0o600 });
+  // A launch folder pruned under a launcher that was killed: nothing listens, and no hook error.
+  await fs.appendFile(file, JSON.stringify(record) + "\n", { mode: 0o600 }).catch(() => {});
+}
+
+const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === "EPERM"; } };
+
+/**
+ * data/account-runs/run-*: each monitored launch's private folder (hook events, Claude Code's
+ * settings, Codex's log), removed when its launcher ends. A launcher killed with its terminal (the
+ * app closed, a reboot) leaves its folder behind. At each launch, a folder goes when its launcher
+ * is gone (owner.json: its process id), or, from launchers older than that file, once nothing in
+ * it changed for 3 days; `keep` and folders in use stay. How many went.
+ */
+export async function pruneRuns(root, { keep = null, now = Date.now(), isAlive = alive } = {}) {
+  let names;
+  try { names = await fs.readdir(root, { withFileTypes: true }); } catch { return 0; }
+  let removed = 0;
+  for (const entry of names) {
+    if (!entry.isDirectory() || !entry.name.startsWith("run-")) continue;
+    const dir = path.join(root, entry.name);
+    if (keep && sameDir(dir, keep, process.platform)) continue;
+    const owner = await readJson(path.join(dir, "owner.json"));
+    let finished;
+    if (Number.isInteger(owner?.pid)) finished = owner.pid !== process.pid && !isAlive(owner.pid);
+    else {
+      let newest = 0;
+      for (const f of [dir, ...(await fs.readdir(dir).catch(() => [])).map(n => path.join(dir, n))]) {
+        newest = Math.max(newest, (await fs.stat(f).catch(() => null))?.mtimeMs ?? 0);
+      }
+      finished = now - newest > 3 * 86_400_000;
+    }
+    // A file still held open (Windows: a CLI's log) keeps its folder.
+    if (finished && await fs.rm(dir, { recursive: true }).then(() => true, () => false)) removed++;
+  }
+  return removed;
 }
 
 async function claudeQuota(session, home) {
@@ -409,9 +443,11 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
       let privateDir, inputArgs = launchArgs, reader;
       if (canMonitor) {
         const root = path.join(path.dirname(accounts), "data/account-runs");
+        if (generation === 0) await pruneRuns(root).catch(() => {});
         await fs.mkdir(root, { recursive: true });
         privateDir = await fs.mkdtemp(path.join(root, "run-"));
         await fs.chmod(privateDir, 0o700).catch(() => {});
+        await fs.writeFile(path.join(privateDir, "owner.json"), JSON.stringify({ pid: process.pid })).catch(() => {});
         childEnv.ATROUS_ACCOUNT_EVENTS = path.join(privateDir, "events.jsonl");
         if (tool === "codex") {
           inputArgs = [...launchArgs, "-c", `log_dir=${JSON.stringify(privateDir)}`];
