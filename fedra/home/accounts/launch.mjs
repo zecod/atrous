@@ -1,5 +1,6 @@
-// Owns only the CLI it starts. Native stdio stays attached to the terminal; no TUI proxy.
-// A confirmed quota error can gracefully exit that CLI and resume its exact saved chat.
+// Owns only the CLI it starts and leaves native stdio attached to its terminal.
+// Claude can route requests over a loopback gateway. Other eligible launches
+// can exit and resume their exact saved chat after a confirmed quota error.
 import fs from "node:fs/promises";
 import path from "node:path";
 import os from "node:os";
@@ -7,6 +8,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { binding, chooseAccount, claudeRecord, claudeQuotaRecord, codexRecord, quotaMessage, recovered, resumeArgs, UUID } from "./handoff.mjs";
+import { claudeGateway, claudeOauth, freshClaudeToken } from "./claude-gateway.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
@@ -15,6 +17,12 @@ const VAR = { claude: "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME" };
 const title = account => String(account.name || account.email || account.id).replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 120);
 const readJson = async file => { try { return JSON.parse(await fs.readFile(file, "utf8")); } catch { return null; } };
 const exists = async file => { try { await fs.access(file); return true; } catch { return false; } };
+const CLAUDE_OVERRIDES = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
+  "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
+  "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_ANTHROPIC_AWS",
+  "CLAUDE_CODE_USE_MANTLE"];
+const overridesClaudeAuth = settings => settings?.apiKeyHelper || settings?.forceLoginMethod === "console" ||
+  CLAUDE_OVERRIDES.some(key => settings?.env?.[key]);
 
 export function invocation(tool, command, args, platform = process.platform) {
   if (platform !== "win32" || /\.exe$/i.test(command)) return { command, args };
@@ -130,13 +138,17 @@ function settingsArgs(args, file) {
   return [...result, "--settings", file];
 }
 
-async function claudeSettings(args, dir) {
+async function suppliedClaudeSettings(args) {
   let settings = {};
   for (let i = 0; i < args.length; i++) {
     const value = args[i] === "--settings" ? args[++i] : args[i].startsWith("--settings=") ? args[i].slice(11) : null;
     if (value === null) continue;
     settings = value.trim().startsWith("{") ? JSON.parse(value) : JSON.parse(await fs.readFile(value, "utf8"));
   }
+  return settings;
+}
+
+async function claudeSettings(args, dir, settings) {
   settings.hooks = { ...settings.hooks };
   for (const event of ["SessionStart", "UserPromptSubmit", "StopFailure"]) {
     settings.hooks[event] = [...(settings.hooks[event] ?? []), { ...(event === "StopFailure" ? { matcher: "rate_limit" } : {}), hooks: [{ type: "command", command: process.execPath, args: [SELF, "hook"], timeout: 5 }] }];
@@ -409,7 +421,7 @@ export async function claudeModel({ transcript, args = [], env = {}, config, cwd
   return "";
 }
 
-export async function supervise({ tool, command, args, accounts = HERE, env = process.env, interactive = Boolean(process.stdin.isTTY), executor, control, grace = 8000 }) {
+export async function supervise({ tool, command, args, accounts = HERE, env = process.env, interactive = Boolean(process.stdin.isTTY), executor, control, grace = 8000, fetchUpstream }) {
   if (!VAR[tool]) throw new Error("Unknown account tool");
   const exe = executor ?? await executable(tool, command);
   const atc = env.ATC_BIN || "atc";
@@ -438,7 +450,8 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
   let launchArgs = args, launchCwd = process.cwd(), session = null, generation = 0, stopped = false, pendingNotice = null;
   // ownLabel null: unknown. A launcher that was killed (its terminal came back after the core or
   // the computer restarted) can leave atrous.own-turn=idle behind, so the first poll writes it.
-  let lastRun, peer = null, ownLabel = null;
+  let lastRun, gateway, peer = null, ownLabel = null;
+  let gatewayLabels = Promise.resolve();
   const onSignal = signal => { stopped = true; if (lastRun?.child.exitCode === null) lastRun.child.kill(signal); };
   const onInterrupt = () => onSignal("SIGINT"), onTerminate = () => onSignal("SIGTERM");
   process.on("SIGINT", onInterrupt); process.on("SIGTERM", onTerminate);
@@ -457,7 +470,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
       const childEnv = { ...env, [VAR[tool]]: home, ATROUS_ACCOUNT: `${tool}:${account.id}` };
       const pinnedAuth = tool === "codex"
         ? env.OPENAI_API_KEY || env.CODEX_API_KEY || env.CODEX_ACCESS_TOKEN
-        : env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY || env.ANTHROPIC_AUTH_TOKEN || env.CLAUDE_CODE_USE_BEDROCK || env.CLAUDE_CODE_USE_VERTEX;
+        : CLAUDE_OVERRIDES.some(key => env[key]);
       // Interactive local account launches only; commands, API-key/provider runs, remote TUIs,
       // non-persistent sessions and custom options we cannot preserve are never restarted.
       let canMonitor = interactive && terminal && !pinnedAuth &&
@@ -469,6 +482,17 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         // Use the verified exec-form hook schema, including on Windows without Git Bash.
         // Older clients launch unchanged rather than guessing at shell quoting/schema support.
         canMonitor = Boolean(match && (Number(match[1]) > 2 || Number(match[1]) === 2 && (Number(match[2]) > 1 || Number(match[2]) === 1 && Number(match[3]) >= 318)));
+      }
+      let settings;
+      if (canMonitor && tool === "claude") {
+        settings = await suppliedClaudeSettings(launchArgs);
+        const files = [path.join(home, "settings.json"), path.join(home, "settings.local.json")];
+        // Project settings may be read from a parent of the terminal's working directory.
+        for (let dir = launchCwd; ; dir = path.dirname(dir)) {
+          files.push(path.join(dir, ".claude/settings.json"), path.join(dir, ".claude/settings.local.json"));
+          if (dir === path.dirname(dir)) break;
+        }
+        canMonitor = ![settings, ...await Promise.all(files.map(readJson))].some(overridesClaudeAuth);
       }
       let privateDir, inputArgs = launchArgs, reader;
       if (canMonitor) {
@@ -485,7 +509,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
           if (help.text.includes("--no-daemon") && !inputArgs.includes("--no-daemon")) inputArgs.unshift("--no-daemon");
           reader = new Lines(path.join(privateDir, "codex-tui.log"));
         } else {
-          inputArgs = await claudeSettings(launchArgs, privateDir);
+          inputArgs = await claudeSettings(launchArgs, privateDir, settings);
           reader = new Lines(childEnv.ATROUS_ACCOUNT_EVENTS);
         }
       }
@@ -493,6 +517,24 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
       const team = tool === "claude" && interactive
         ? await teammatePanes({ args: inputArgs, env: childEnv, config: home, cwd: launchCwd, home: path.dirname(accounts) }) : null;
       // Atrous's skills, for this Claude Code only (never ~/.claude/skills).
+      if (canMonitor && tool === "claude" && !team && !childEnv.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS) {
+        const linked = st?.accounts?.filter(a => a.tool === "claude" && !a.pending);
+        const oauth = async a => await valid(a) ? claudeOauth(a, homeFor(a)) : null;
+        const login = canMonitor && linked?.some(a => a.id !== account.id) ? await oauth(account) : null;
+        if (login?.refreshToken || freshClaudeToken(login)) {
+          gateway = await claudeGateway({ initial: account, state, usage, token: async a => freshClaudeToken(await oauth(a)), fetchUpstream,
+            switched: (from, to, previousPickAt) => {
+              gatewayLabels = gatewayLabels.then(async () => {
+                await label("atrous-account", `claude:${to.id}`);
+                await label("atrous.account.handoff", JSON.stringify({ id: randomUUID(), phase: "routed", tool, from: from.id, to: to.id, name: title(to), previousPickAt }));
+              }).catch(() => {});
+            },
+          });
+          Object.assign(childEnv, gateway.env);
+          const noProxy = env.no_proxy || env.NO_PROXY;
+          childEnv.NO_PROXY = childEnv.no_proxy = noProxy === "*" ? "*" : [noProxy, "127.0.0.1"].filter(Boolean).join(",");
+        }
+      }
       const plugin = tool === "claude" ? await claudePlugin({ home: path.dirname(accounts), env: childEnv }).catch(() => null) : null;
       const runArgs = plugin ? ["--plugin-dir", plugin, ...(team?.args ?? inputArgs)] : team?.args ?? inputArgs;
       const running = start(exe, runArgs, team?.env ?? childEnv, launchCwd);
@@ -565,7 +607,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
             if (exact && !exited) await label("atrous.resume", JSON.stringify(exact));
           }
         }
-        if (quota && session && (tool === "codex" || await claudeQuota(session, home))) {
+        if (!gateway && quota && session && (tool === "codex" || await claudeQuota(session, home))) {
           st = await state(); const snapshot = await usage();
           const model = quota.model || session.model;
           // The limits that bind this session: a model's own limit only when it runs that model.
@@ -626,6 +668,8 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
       pendingNotice = { id: `${runId}-${currentGeneration}`, tool, from: previous.id, to: account.id, name: title(account), session: session.id };
     }
   } finally {
+    gateway?.close();
+    await gatewayLabels;
     process.removeListener("SIGINT", onInterrupt); process.removeListener("SIGTERM", onTerminate);
     await label("atrous-account", "");
     await label("atrous.account.handoff", "");

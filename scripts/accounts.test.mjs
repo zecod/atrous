@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { binding, chooseAccount, quotaMessage, codexRecord, claudeRecord, claudeQuotaRecord, resumeArgs, CONTINUE, FRESH_MS } from "../fedra/home/accounts/handoff.mjs";
 import { supervise, codexSession, invocation, exactResume, claudeModel, pruneRuns } from "../fedra/home/accounts/launch.mjs";
+import { claudeGateway } from "../fedra/home/accounts/claude-gateway.mjs";
 const id = "019a0000-0000-7000-8000-000000000001";
 const now = Date.now();
 const state = () => ({ active: { codex: "paid" }, auto: { enabled: true, resume: true, threshold: 95 }, accounts: ["paid", "free", "third"].map(id => ({ tool: "codex", id })) });
@@ -48,6 +49,8 @@ test("monthly limits bind; failed accounts cannot ping-pong before verified rese
   assert.equal(binding("codex", { rows: [{ pct: 10 }, { pct: 100, kind: "monthly" }] }, "", now).blocked, true);
   assert.equal(binding("claude", { rows: [{ pct: 100, kind: "model", label: "Opus" }, { pct: 15 }] }, "sonnet", now).pct, 15);
   assert.equal(binding("claude", { rows: [{ pct: 100, kind: "model", label: "Opus" }] }, "claude-opus-4-5", now).blocked, true);
+  assert.equal(binding("claude", { rows: [{ pct: 96, kind: "model", label: "Claude Sonnet 4.5" }] }, "claude-sonnet-4-5", now).pct, 96);
+  assert.equal(binding("claude", { rows: [{ pct: 96, kind: "model", label: "Claude Sonnet 4.5" }] }, "claude-opus-4-5", now).pct, 0);
   const failed = new Map([["free", { resets: now - 1000 }]]);
   assert.equal(chooseAccount(state(), { "codex:free": entry(5) }, "codex", "paid", failed, "", now).id, "free");
   failed.set("free", { resets: null });
@@ -423,3 +426,92 @@ for (const tool of ["codex", "claude"]) {
   test(`${tool}: an account whose settings copies can't be refreshed still starts and resumes`, { timeout: 20_000 }, t => fixture(t, tool, "unsynced"));
   test(`${tool}: the terminal comes back after a reboot on its exact conversation`, { timeout: 15_000 }, t => fixture(t, tool, "relabel"));
 }
+
+test("Claude switches on the next request while keeping one CLI and its profile", { timeout: 15_000 }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-gateway-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const accounts = path.join(root, "accounts");
+  const linked = ["paid", "free"].map(id => ({ tool: "claude", id, dir: path.join(accounts, id) }));
+  for (const account of linked) {
+    await fs.mkdir(account.dir, { recursive: true });
+    await fs.writeFile(path.join(account.dir, ".atrous-account.json"), "{}");
+    await fs.writeFile(path.join(account.dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: `${account.id}-fixture` } }));
+  }
+  await fs.writeFile(path.join(accounts, "profile.mjs"), "");
+  await fs.writeFile(path.join(accounts, "state.json"), JSON.stringify({ active: { claude: "paid" }, auto: { enabled: true, resume: true, threshold: 95 }, accounts: linked }));
+  await fs.writeFile(path.join(accounts, "usage.json"), JSON.stringify({ "claude:paid": entry(90), "claude:free": entry(10) }));
+  const routed = [];
+  const labels = [];
+  const code = await supervise({
+    tool: "claude", args: [], accounts, interactive: true,
+    env: { ...process.env, FIXTURE_MODE: "gateway", FIXTURE_TOOL: "claude", FIXTURE_ROOT: root, ATC_TERMINAL_ID: "fixture:1" },
+    executor: { command: process.execPath, prefix: [fileURLToPath(new URL("./fixtures/account-agent.mjs", import.meta.url))] },
+    control: async args => {
+      if (args[0] !== "get") { assert.equal(args[0], "label"); labels.push(args[2]); }
+      return { code: 0 };
+    },
+    fetchUpstream: async (url, options) => {
+      assert.equal(url, "https://api.anthropic.com/v1/messages?beta=true");
+      assert.equal(options.headers.get("x-atrous-gateway"), null);
+      assert.equal(options.headers.get("anthropic-beta"), "test-beta,oauth-2025-04-20");
+      assert.deepEqual(JSON.parse(options.body), { model: "claude-sonnet", stream: true });
+      routed.push(options.headers.get("authorization"));
+      return new Response("data: streaming\n\n", { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  assert.equal(code, 0);
+  assert.deepEqual(routed, ["Bearer paid-fixture", "Bearer free-fixture"]);
+  assert.ok(labels.includes("atrous-account=claude:free"));
+  assert.ok(labels.some(label => label?.includes('"phase":"routed"')));
+  const rows = (await fs.readFile(path.join(root, "runs.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+  assert.deepEqual(rows.map(row => row.type), ["start", "reply", "reply", "exit"]);
+  assert.equal(rows[0].home, linked[0].dir);
+  assert.equal(rows[3].home, linked[0].dir);
+  for (const reply of rows.slice(1, 3)) {
+    assert.equal(reply.status, 200);
+    assert.equal(reply.text, "data: streaming\n\n");
+  }
+});
+
+test("Claude gateway authenticates loopback and retries only a confirmed quota rejection", async t => {
+  const linked = ["paid", "free"].map(id => ({ tool: "claude", id }));
+  let confirmed = false;
+  let discovery = false;
+  const calls = [];
+  const gateway = await claudeGateway({
+    initial: linked[0],
+    state: async () => ({ accounts: linked, active: { claude: "paid" }, auto: { enabled: true, resume: true, threshold: 95 } }),
+    usage: async () => ({ "claude:paid": entry(discovery ? 96 : 90), "claude:free": entry(10) }),
+    token: async account => `${account.id}-fixture`,
+    switched: async () => {},
+    fetchUpstream: async (url, { headers }) => {
+      const auth = headers.get("authorization");
+      calls.push(auth);
+      if (new URL(url).pathname === "/v1/models") return Response.json({ data: [] });
+      return auth === "Bearer paid-fixture"
+        ? new Response("throttled", { status: 429, headers: confirmed ? { "anthropic-ratelimit-unified-status": "rejected" } : {} })
+        : new Response("ok");
+    },
+  });
+  t.after(() => gateway.close());
+  const url = `${gateway.env.ANTHROPIC_BASE_URL}/v1/messages`;
+  const post = headers => fetch(url, { method: "POST", headers, body: '{"model":"claude-sonnet"}' });
+  assert.equal((await post({})).status, 401);
+  assert.deepEqual(calls, []);
+  const [name, value] = gateway.env.ANTHROPIC_CUSTOM_HEADERS.split(": ");
+  const headers = { [name]: value };
+  discovery = true;
+  const models = await fetch(`${gateway.env.ANTHROPIC_BASE_URL}/v1/models?limit=1000`, { headers });
+  assert.deepEqual(await models.json(), { data: [] });
+  assert.deepEqual(calls.splice(0), ["Bearer paid-fixture"]);
+  discovery = false;
+  const throttle = await post(headers);
+  assert.equal(throttle.status, 429);
+  assert.equal(await throttle.text(), "throttled");
+  assert.deepEqual(calls, ["Bearer paid-fixture"]);
+  confirmed = true;
+  const response = await post(headers);
+  assert.equal(response.status, 200);
+  assert.equal(await response.text(), "ok");
+  assert.deepEqual(calls, ["Bearer paid-fixture", "Bearer paid-fixture", "Bearer free-fixture"]);
+});

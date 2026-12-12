@@ -28,7 +28,10 @@ no separate core update. Settings reports "Up to date" only after a successful
 check; on failure, check the connection and retry.
 
 Settings > Accounts controls the account for new Codex and Claude Code launches.
-With automatic switching and "Resume running agents after a quota limit" enabled,
+Eligible interactive Claude Code 2.1.318+ launches with two linked accounts use a
+local gateway and can switch accounts on the next request with the conversation open.
+The Fedra sidebar checks usage every five minutes for accounts with valid access tokens.
+With automatic switching and "Switch accounts in running agents" enabled,
 new interactive launches through Atrous can resume their exact saved conversation
 on another linked account after a confirmed quota error. The warning threshold
 does not interrupt work. Claude Code requires 2.1.318 or newer; unsupported launch
@@ -39,7 +42,7 @@ only a session known to run that model (its replies, `--model`, settings); other
 the limits all models share. Settings > Accounts offers
 Reconnect for an account whose login expired or was refused; it changes only that account.
 The terminal's `atrous-account` label follows its current account; the JSON label
-`atrous.account.handoff` reports `switching`, `waiting` or `resumed`. Once its session is
+`atrous.account.handoff` reports `switching`, `waiting`, `resumed` or `routed`. Once its session is
 known, `atrous.resume` names that exact session, so a reboot brings each agent back on its
 own conversation.
 

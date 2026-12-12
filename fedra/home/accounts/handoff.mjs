@@ -9,7 +9,10 @@ export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{1
 export function binding(tool, usage, model = "", now = Date.now()) {
   let best = { pct: 0, resets: null };
   for (const row of usage?.rows ?? []) {
-    if (tool === "claude" && row.kind === "model" && !(model && String(model).toLowerCase().includes(String(row.label).toLowerCase().split(/\s+/)[0]))) continue;
+    if (tool === "claude" && row.kind === "model") {
+      const family = String(row.label ?? "").toLowerCase().trim().replace(/^claude\s+/, "").split(/\s+/)[0];
+      if (!model || !family || !String(model).toLowerCase().includes(family)) continue;
+    }
     const pct = row.resets && row.resets <= now ? 0 : Math.max(0, Number(row.pct) || 0);
     if (pct >= best.pct) best = { pct, resets: row.resets ?? null };
   }
