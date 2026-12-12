@@ -12,6 +12,25 @@ const resumed = args.includes(tool === "codex" ? "resume" : "--resume");
 const id = "019a0000-0000-7000-8000-000000000001", other = "019a0000-0000-7000-8000-000000000002";
 const record = row => fs.appendFile(path.join(root, "runs.jsonl"), JSON.stringify(row) + "\n");
 await record({ type: "start", home, args, resumed, cwd: process.cwd(), account: env.ATROUS_ACCOUNT });
+if (env.FIXTURE_MODE === "gateway") {
+  const request = async () => {
+    const [name, value] = env.ANTHROPIC_CUSTOM_HEADERS.split(": ");
+    const response = await fetch(`${env.ANTHROPIC_BASE_URL}/v1/messages?beta=true`, {
+      method: "POST",
+      headers: { [name]: value, authorization: "Bearer paid-fixture", "anthropic-beta": "test-beta", "content-type": "application/json" },
+      body: JSON.stringify({ model: "claude-sonnet", stream: true }),
+    });
+    await record({ type: "reply", status: response.status, text: await response.text() });
+  };
+  await request();
+  const file = path.join(root, "accounts", "usage.json");
+  const usage = JSON.parse(await fs.readFile(file, "utf8"));
+  usage["claude:paid"].rows[0].pct = 96;
+  await fs.writeFile(file, JSON.stringify(usage));
+  await request();
+  await record({ type: "exit", home });
+  process.exit(0);
+}
 if (tool === "claude") {
   // Claude Code's live registry: <config>/sessions/<pid>.json, with its messaging name.
   await fs.mkdir(path.join(home, "sessions"), { recursive: true });

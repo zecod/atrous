@@ -139,9 +139,10 @@ export async function saveUsageSnapshot(usage) {
 // Makes `id` the account new agents of `tool` start on. `onlyIf`: only while that id is still the
 // active one (the card's automatic switch: a person's pick made meanwhile wins). Then tells the
 // usage card, so it shows that account at once and fetches its numbers if they're due.
-export async function setActive(tool, id, by, onlyIf) {
+export async function setActive(tool, id, by, onlyIf, previousPickAt) {
   const next = await updateState((s) => {
     if (onlyIf !== undefined && s.active[tool] !== onlyIf) return false;
+    if (previousPickAt !== undefined && (s.picked?.[tool]?.at ?? null) !== previousPickAt) return false;
     const a = s.accounts.find((x) => x.tool === tool && x.id === id);
     if (!a || a.pending) return false;
     if (s.active[tool] === id) return false;
@@ -309,7 +310,7 @@ function jwtClaims(token) {
 // "claude-fable-5-1" for the Fable limit; "opus" leaves it out).
 export function modelMatches(model, label) {
   const m = String(model ?? "").toLowerCase();
-  const word = String(label ?? "").toLowerCase().split(/\s+/)[0];
+  const word = String(label ?? "").toLowerCase().trim().replace(/^claude\s+/, "").split(/\s+/)[0];
   return Boolean(m && word && m.includes(word));
 }
 

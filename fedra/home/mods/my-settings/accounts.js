@@ -594,7 +594,7 @@ export class AccountsPage extends View {
       .child(v_flex().flex_1().min_w(0).gap(3)
         .child(div().text_size(14).text_color(t.foreground).child("Switch accounts automatically"))
         .child(div().text_size(12.5).line_height("18px").text_color(t.dim)
-          .child(`When the account in use reaches ${th}% of its limit, new agents start on the next account with room.`)))
+          .child(`At ${th}% of the limit, select the next account with room for new agents and eligible open Claude conversations.`)))
       .child(h_flex().flex_none().gap(14).items_center()
         .child(stepper)
         .child(this.toggle(t, "ac-auto", on, (_e, cx) => this.toggleAuto(cx))));
@@ -617,16 +617,16 @@ export class AccountsPage extends View {
       })
       .child(this.heading(t, "Accounts"))
       .child(div().pb(16).text_size(12.5).line_height("18px").text_color(t.dim)
-        .child("Use more than one Claude Code or Codex login. Pick the account for new agents, and optionally resume quota-limited conversations on another account."))
+        .child("Connect Claude Code and Codex accounts, then choose which account your agents use."))
       .child(v_flex().w_full().gap(16).children(TOOL_KEYS.map((tool) => this.card(t, st, tool, usage, running))))
       .child(div().h(22))
       .child(this.heading(t, "Switching"))
       .child(this.autoRow(t, st))
       .child(h_flex().w_full().gap(16).py(12).items_center()
         .child(v_flex().flex_1().min_w(0).gap(3)
-          .child(div().text_size(14).text_color(t.foreground).child("Resume running agents after a quota limit"))
+          .child(div().text_size(14).text_color(t.foreground).child("Switch accounts in running agents"))
           .child(div().text_size(12.5).line_height("18px").text_color(t.dim)
-            .child("Codex and Claude Code started through Atrous resume the same conversation on another account with room. Requires automatic switching; the warning threshold never interrupts active work.")))
+            .child("Claude Code can switch on its next request while the conversation stays open. Codex can resume on another account after a confirmed quota limit.")))
         .child(this.toggle(t, "ac-resume", st.auto.enabled && st.auto.resume, (_e, cx) => { if (st.auto.enabled) this.toggleResume(cx); } ).when(!st.auto.enabled, el => el.opacity(0.45))));
   }
 }

@@ -33,8 +33,9 @@
 // - Automatic switching (Settings > Accounts): when the active account's binding limit (5-hour,
 //   weekly, or the weekly limit of the Claude model in settings.json) crosses the threshold, or the
 //   service says the limit is reached, the next logged-in account with room becomes active for new
-//   agents, with a toast. Only a crossing counts: an account someone picked while it was already
-//   over the threshold is left alone. setActive switches only if the account it saw is still
+//   agents, with a toast. Claude's gateway also reads the snapshot before each request.
+//   A manual pick made while an account is already over the threshold takes precedence.
+//   setActive switches only if the account it saw is still
 //   active (a pick made meanwhile wins), and never twice within 10 minutes.
 // - Folded: each tool's active account (its name when the tool has several). Unfolded: the active
 //   account's limits, then the other logged-in accounts on one line each (a click switches).
@@ -93,8 +94,11 @@ function windowLabel(seconds) {
 }
 
 const retryAfter = (r) => {
-  const s = Number(r.headers?.get?.("retry-after"));
-  return Number.isFinite(s) && s > 0 ? s * 1000 : 0;
+  const header = r.headers?.get?.("retry-after");
+  if (!header) return 0;
+  const seconds = Number(header);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  return Math.max(0, Date.parse(header) - Date.now()) || 0;
 };
 
 // -> { rows, plan?, blocked? } or { http, error, retry? }
@@ -108,13 +112,22 @@ async function fetchClaude(o) {
   const d = await r.json();
   const at = (s) => (s ? Date.parse(s) : null);
   const rows = [];
-  // The 5-hour session only exists while one is running; without it the card shows week + models.
-  if (d.five_hour) rows.push({ kind: "session", label: "5h", short: "5h", pct: d.five_hour.utilization ?? 0, resets: at(d.five_hour.resets_at) });
-  if (d.seven_day) rows.push({ kind: "week", label: "Week", short: "W", pct: d.seven_day.utilization, resets: at(d.seven_day.resets_at) });
-  // Per-model weekly limits (Fable, ...): always listed, even before they're in force.
-  for (const l of d.limits ?? []) {
-    if (l.kind !== "weekly_scoped") continue;
-    rows.push({ kind: "model", label: l.scope?.model?.display_name ?? "Model", short: (l.scope?.model?.display_name ?? "M")[0], pct: l.percent ?? 0, resets: at(l.resets_at) });
+  const add = (kind, label, short, pct, resets) => {
+    if (Number.isFinite(pct) && pct >= 0) rows.push({ kind, label, short, pct, resets: at(resets) });
+  };
+  add("session", "5h", "5h", d.five_hour?.utilization, d.five_hour?.resets_at);
+  add("week", "Week", "W", d.seven_day?.utilization, d.seven_day?.resets_at);
+  // Anthropic supplies both named model windows and scoped limits, depending on the plan.
+  const scoped = new Set();
+  for (const l of Array.isArray(d.limits) ? d.limits : []) {
+    const label = l?.scope?.model?.display_name;
+    if (l?.kind !== "weekly_scoped" || typeof label !== "string" || !label || !Number.isFinite(l.percent)) continue;
+    add("model", label, label[0], l.percent, l.resets_at);
+    scoped.add(label.toLowerCase().trim().replace(/^claude\s+/, "").split(/\s+/)[0]);
+  }
+  for (const [field, label] of [["seven_day_sonnet", "Sonnet"], ["seven_day_opus", "Opus"]]) {
+    const window = d[field];
+    if (!scoped.has(label.toLowerCase())) add("model", label, label[0], window?.utilization, window?.resets_at);
   }
   return { rows };
 }
@@ -245,12 +258,15 @@ export default class UsageCard extends View {
     for (const label of Object.values(shared("accounts.handoffs") ?? {})) {
       let event;
       try { event = JSON.parse(label ?? "null"); } catch { continue; }
-      if (!event?.id || !TOOLS[event.tool] || !["waiting", "resumed"].includes(event.phase)) continue;
+      if (!event?.id || !TOOLS[event.tool] || !["waiting", "resumed", "routed"].includes(event.phase)) continue;
       const key = `${event.id}:${event.phase}`;
       if (this.handoffSeen.has(key)) continue;
       this.handoffSeen.add(key);
       while (this.handoffSeen.size > 150) this.handoffSeen.delete(this.handoffSeen.values().next().value);
-      if (event.phase === "resumed") {
+      if (event.phase === "routed") {
+        await setActive(event.tool, event.to, "auto", event.from, event.previousPickAt);
+        notify({ title: `Claude Code switched to ${event.name}`, body: "The conversation is still open in the same terminal.", timeout: 9000 });
+      } else if (event.phase === "resumed") {
         await setActive(event.tool, event.to, "auto", event.from);
         notify({ title: `${TOOLS[event.tool].name} resumed on ${event.name}`, body: "The same saved conversation continues in its terminal.", timeout: 9000 });
       } else {
@@ -280,20 +296,22 @@ export default class UsageCard extends View {
         }
         const usage = { ...(shared("accounts.usage") ?? {}) };
         const emails = {};
-        for (const a of st.accounts) {
+        await Promise.all(st.accounts.map(async (a) => {
           const key = keyOf(a);
-          if (a.pending) { delete usage[key]; continue; } // a first login still running: Settings shows it
-          const login = await readLogin(a).catch(() => ({ state: "out" }));
-          const who = await readEmail(a).catch(() => null);
+          if (a.pending) { delete usage[key]; return; } // a first login still running: Settings shows it
+          const [login, who] = await Promise.all([
+            readLogin(a).catch(() => ({ state: "out" })),
+            readEmail(a).catch(() => null),
+          ]);
           if (who && who !== a.email) emails[key] = who;
-          // Another identity in that folder drops its numbers; a new login asks at once.
-          const { entry, due } = beforeFetch(usage[key], login, who, { tool: a.tool, manual });
           const now = Date.now();
-          if (!due || login.state !== "in") { usage[key] = entry; continue; }
+          const { entry, due } = beforeFetch(usage[key], login, who, { tool: a.tool, manual, now });
+          if (login.state !== "in") { usage[key] = entry; return; }
           if (!login.fresh) {
-            usage[key] = { ...entry, rows: entry.rows ?? [], error: null, stale: entry.rows?.length ? "not updated" : null, note: `Updates when ${TOOLS[a.tool].name} next runs on it`, next: now + SOON };
-            continue;
+            usage[key] = { ...entry, rows: entry.rows ?? [], error: null, stale: entry.rows?.length ? "not updated" : null, note: `Updates when ${TOOLS[a.tool].name} next runs on it`, next: due ? now + SOON : entry.next };
+            return;
           }
+          if (!due) { usage[key] = entry; return; }
           usage[key] = { ...entry, fetching: true };
           this.publishUsage(usage);
           let r;
@@ -304,18 +322,18 @@ export default class UsageCard extends View {
           }
           const t = Date.now();
           if (r.rows) {
-            usage[key] = { ...entry, plan: r.plan || entry.plan, rows: r.rows, blocked: Boolean(r.blocked), at: t, error: null, denied: false, stale: null, note: null, http: t, next: t + EVERY, fetching: false };
+            usage[key] = { ...entry, plan: r.plan || entry.plan, rows: r.rows, blocked: Boolean(r.blocked), at: t, error: null, denied: false, stale: null, note: null, http: t, next: now + EVERY, fetching: false };
           } else {
             // A passing failure (offline, rate limited, server error) keeps the last good numbers.
             const keep = entry.rows?.length && (r.offline || r.http === 429 || r.http >= 500);
-            const next = r.offline ? t + SOON : t + (r.retry ?? (a.tool === "claude" ? EVERY : SOON));
+            const next = t + (r.retry ?? (a.tool === "claude" ? EVERY : SOON));
             // A 401: the service refused this login; Settings offers Reconnect.
             usage[key] = keep
               ? { ...entry, stale: "not updated", http: r.offline ? entry.http : t, next, fetching: false }
               : { ...entry, rows: [], at: null, error: r.error, denied: r.http === 401, note: null, http: r.offline ? entry.http : t, next, fetching: false };
           }
           this.publishUsage(usage);
-        }
+        }));
         for (const k of Object.keys(usage)) if (!st.accounts.some((a) => keyOf(a) === k)) delete usage[k];
         this.publishUsage(usage);
         // The credential-free snapshot account launchers resume quota-stopped agents with: one
@@ -342,9 +360,8 @@ export default class UsageCard extends View {
     });
   }
 
-  // Only a crossing switches: `seen` remembers, per account, whether its binding limit was over the
-  // threshold the last time fresh numbers came in (while switching was on). An account picked while
-  // already over it stays until it drops below and crosses again.
+  // Keep the crossing time so a manual pick can take precedence. For Claude,
+  // recheck accounts that had no verified destination when they crossed.
   async autoSwitch(st, usage) {
     const th = st.auto.threshold;
     const before = this.seen;
@@ -358,7 +375,10 @@ export default class UsageCard extends View {
     const over = (a, u) => { const b = binding(a.tool, u, this.models[a.tool]); return { b, over: b.reached || b.pct >= th }; };
     for (const a of st.accounts) {
       const u = usage[keyOf(a)];
-      if (u?.login === "in" && u.rows?.length && u.at && now - u.at < FRESH) seen[keyOf(a)] = { over: over(a, u).over, at: u.at };
+      if (u?.login !== "in" || !u.rows?.length || !u.at || now - u.at >= FRESH || u.stale || u.error) continue;
+      const prior = before[keyOf(a)];
+      const isOver = over(a, u).over;
+      seen[keyOf(a)] = { over: isOver, at: isOver && prior?.over ? prior.at : u.at };
     }
     this.seen = seen;
     try { localStorage.setItem("acct-seen", JSON.stringify(seen)); } catch {}
@@ -367,10 +387,13 @@ export default class UsageCard extends View {
       if (accs.length < 2) continue;
       const cur = activeOf(st, tool);
       const cu = usage[keyOf(cur)];
-      if (cu?.login !== "in" || !cu.rows?.length || !cu.at || now - cu.at > FRESH) continue;
+      if (cu?.login !== "in" || !cu.rows?.length || !cu.at || now - cu.at > FRESH || cu.stale || cu.error) continue;
       const { b, over: isOver } = over(cur, cu);
-      if (!isOver || before[keyOf(cur)]?.over) continue;
       const last = st.picked?.[tool];
+      if (!isOver) continue;
+      if (tool === "claude") {
+        if (last?.by === "user" && last.at >= seen[keyOf(cur)]?.at) continue;
+      } else if (before[keyOf(cur)]?.over) continue;
       if (last?.by === "auto" && now - (last.at ?? 0) < 10 * 60000) continue;
       const i = accs.findIndex((a) => a.id === cur.id);
       const order = [...accs.slice(i + 1), ...accs.slice(0, Math.max(0, i))].filter((a) => a.id !== cur.id);
@@ -378,22 +401,24 @@ export default class UsageCard extends View {
       for (const a of order) {
         const u = usage[keyOf(a)];
         if (u?.rows?.length) {
-          if (!over(a, u).over) { pick = a; break; }
+          if ((tool === "codex" || !u.stale && !u.error && now - (u.at ?? 0) <= FRESH) && !over(a, u).over) { pick = a; break; }
         } else unknown ??= a;
       }
-      pick ??= unknown;
+      if (tool === "codex") pick ??= unknown;
       const curName = displayName(cur, cu.who);
       const why = b.reached && b.pct < 100 ? "hit its limit" : `reached ${Math.round(b.pct)}% of its ${limitName(b)} limit`;
       if (!pick) {
-        notify({ title: `${TOOLS[tool].name}: every account is near its limit`, body: `${curName} ${why}, and no other account has room.`, level: "warning", timeout: 12000, action: { name: "mod.open", args: { name: "accounts" } } });
+        if (!before[keyOf(cur)]?.over) notify({ title: `${TOOLS[tool].name}: no available account`, body: `${curName} ${why}. No linked account has a recent quota check showing room.`, level: "warning", timeout: 12000, action: { name: "mod.open", args: { name: "accounts" } } });
         continue;
       }
-      const next = await setActive(tool, pick.id, "auto", cur.id);
+      const next = await setActive(tool, pick.id, "auto", cur.id, last?.at ?? null);
       if (!next) continue; // someone picked another account meanwhile: theirs stands
       const pickName = displayName(pick, usage[keyOf(pick)]?.who);
       notify({
         title: `${TOOLS[tool].name}: switched to ${pickName}`,
-        body: `${curName} ${why}. New agents start on ${pickName}; running agents continue until their own quota is exhausted.`,
+        body: tool === "claude"
+          ? `${curName} ${why}. New launches and eligible open conversations can use ${pickName}.`
+          : `${curName} ${why}. New agents start on ${pickName}; running agents continue until their own quota is exhausted.`,
         level: "warning",
         timeout: 15000,
         icon: TOOLS[tool].icon,
@@ -402,11 +427,11 @@ export default class UsageCard extends View {
     }
   }
 
-  // A click on another account's line: new agents start on it.
+  // A click on another account's line selects it for new launches and the Claude gateway.
   use(a, cx) {
     cx.spawn(async (cx) => {
       const next = await setActive(a.tool, a.id, "user");
-      if (next) notify({ title: `${TOOLS[a.tool].name}: using ${displayName(a)}`, body: "New agents start on this account; running ones keep theirs.", level: "info", timeout: 6000, icon: TOOLS[a.tool].icon });
+      if (next) notify({ title: `${TOOLS[a.tool].name}: using ${displayName(a)}`, body: a.tool === "claude" ? "Open conversations using the Atrous gateway can switch on their next request." : "New agents start on this account.", level: "info", timeout: 6000, icon: TOOLS[a.tool].icon });
       this.lastActive = JSON.stringify(currentState().active);
       this.fit();
       this.pass(cx, {});
