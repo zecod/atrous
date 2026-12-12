@@ -12,6 +12,10 @@ const resumed = args.includes(tool === "codex" ? "resume" : "--resume");
 const id = "019a0000-0000-7000-8000-000000000001", other = "019a0000-0000-7000-8000-000000000002";
 const record = row => fs.appendFile(path.join(root, "runs.jsonl"), JSON.stringify(row) + "\n");
 await record({ type: "start", home, args, resumed, cwd: process.cwd(), account: env.ATROUS_ACCOUNT });
+if (env.FIXTURE_MODE === "inspect") {
+  await record({ type: "inspect", gateway: Boolean(env.ANTHROPIC_BASE_URL && env.ANTHROPIC_CUSTOM_HEADERS) });
+  process.exit(0);
+}
 if (env.FIXTURE_MODE === "gateway") {
   const request = async () => {
     const [name, value] = env.ANTHROPIC_CUSTOM_HEADERS.split(": ");

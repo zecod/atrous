@@ -65,6 +65,11 @@ export async function claudeGateway({ initial, state, usage, token, switched, fe
       if (st && !accounts.some(a => a.id === "default")) accounts.unshift({ tool: "claude", id: "default" });
       const linked = accounts.find(a => a.id === current.id && a.dir === current.dir);
       const auto = st && st.auto?.enabled !== false && st.auto?.resume !== false;
+      if (failedAccount) {
+        rejected.set(failedAccount.id, { resets: binding("claude", snapshot?.[`claude:${failedAccount.id}`], model).resets });
+        // A pick made during this request belongs to the next request if retries are off.
+        if (!auto) return { account: current, authorization: null };
+      }
       const usable = async account => {
         if (!account) return null;
         if (account.id === initial.id && account.dir === initial.dir && originalAuth) return originalAuth;
@@ -74,15 +79,19 @@ export async function claudeGateway({ initial, state, usage, token, switched, fe
       let authorization = await usable(linked);
       const quota = snapshot?.[`claude:${current.id}`];
       const limit = binding("claude", quota, model);
-      if (failedAccount) rejected.set(failedAccount.id, { resets: binding("claude", snapshot?.[`claude:${failedAccount.id}`], model).resets });
       if (!canSwitch) return { account: current, authorization };
       const fresh = quota?.login === "in" && !quota.error && !quota.stale && quota.at && Date.now() - quota.at <= FRESH_MS;
       const picked = st?.picked?.claude;
-      const requested = picked?.by === "user" && picked.at !== lastPick && picked.id === st.active?.claude ? accounts.find(a => a.id === picked.id) : null;
+      const manual = picked?.by === "user" && picked.id === st.active?.claude;
+      const requested = manual && picked.at !== lastPick ? accounts.find(a => a.id === picked.id) : null;
       let next = requested && requested.id !== current.id ? requested : null;
       let nextAuth = await usable(next);
       if (requested && (!next || nextAuth)) lastPick = picked.at;
-      if (auto && !nextAuth && (!authorization || rejected.has(current.id) || fresh && (limit.blocked || limit.pct >= (st.auto?.threshold ?? 95)))) {
+      // Match the sidebar across refreshes. A deliberate pick after a warning lasts until
+      // a new crossing, a hard limit or a confirmed rejection.
+      const keepPick = manual && picked.id === current.id && picked.at >= (quota?.overSince ?? quota?.at);
+      const over = fresh && (limit.blocked || !keepPick && limit.pct >= (st.auto?.threshold ?? 95));
+      if (auto && !nextAuth && (!authorization || rejected.has(current.id) || over)) {
         // Try each quota-eligible account until one also has a usable login.
         const checkedAt = Date.now();
         const verified = Object.fromEntries(Object.entries(snapshot ?? {}).filter(([, entry]) =>

@@ -23,6 +23,7 @@ const CLAUDE_OVERRIDES = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPI
   "CLAUDE_CODE_USE_MANTLE"];
 const overridesClaudeAuth = settings => settings?.apiKeyHelper || settings?.forceLoginMethod === "console" ||
   CLAUDE_OVERRIDES.some(key => settings?.env?.[key]);
+const agentTeamsEnabled = env => /^(?:1|true|yes|on)$/i.test(env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS);
 
 export function invocation(tool, command, args, platform = process.platform) {
   if (platform !== "win32" || /\.exe$/i.test(command)) return { command, args };
@@ -483,7 +484,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         // Older clients launch unchanged rather than guessing at shell quoting/schema support.
         canMonitor = Boolean(match && (Number(match[1]) > 2 || Number(match[1]) === 2 && (Number(match[2]) > 1 || Number(match[2]) === 1 && Number(match[3]) >= 318)));
       }
-      let settings;
+      let settings, agentTeams = agentTeamsEnabled(childEnv);
       if (canMonitor && tool === "claude") {
         settings = await suppliedClaudeSettings(launchArgs);
         const files = [path.join(home, "settings.json"), path.join(home, "settings.local.json")];
@@ -492,7 +493,9 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
           files.push(path.join(dir, ".claude/settings.json"), path.join(dir, ".claude/settings.local.json"));
           if (dir === path.dirname(dir)) break;
         }
-        canMonitor = ![settings, ...await Promise.all(files.map(readJson))].some(overridesClaudeAuth);
+        const sources = [settings, ...await Promise.all(files.map(readJson))];
+        canMonitor = !sources.some(overridesClaudeAuth);
+        agentTeams ||= sources.some(s => agentTeamsEnabled(s?.env));
       }
       let privateDir, inputArgs = launchArgs, reader;
       if (canMonitor) {
@@ -516,11 +519,10 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
       // Not in launchArgs: a handoff resumes with the person's own options, and adds these again.
       const team = tool === "claude" && interactive
         ? await teammatePanes({ args: inputArgs, env: childEnv, config: home, cwd: launchCwd, home: path.dirname(accounts) }) : null;
-      // Atrous's skills, for this Claude Code only (never ~/.claude/skills).
-      if (canMonitor && tool === "claude" && !team && !childEnv.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS) {
+      if (canMonitor && tool === "claude" && !agentTeams) {
         const linked = st?.accounts?.filter(a => a.tool === "claude" && !a.pending);
         const oauth = async a => await valid(a) ? claudeOauth(a, homeFor(a)) : null;
-        const login = canMonitor && linked?.some(a => a.id !== account.id) ? await oauth(account) : null;
+        const login = linked?.some(a => a.id !== account.id) ? await oauth(account) : null;
         if (login?.refreshToken || freshClaudeToken(login)) {
           gateway = await claudeGateway({ initial: account, state, usage, token: async a => freshClaudeToken(await oauth(a)), fetchUpstream,
             switched: (from, to, previousPickAt) => {
@@ -530,11 +532,14 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
               }).catch(() => {});
             },
           });
-          Object.assign(childEnv, gateway.env);
+          // teammatePanes prepares a copy of the environment even for solo sessions.
+          const runtime = team?.env ?? childEnv;
+          Object.assign(runtime, gateway.env);
           const noProxy = env.no_proxy || env.NO_PROXY;
-          childEnv.NO_PROXY = childEnv.no_proxy = noProxy === "*" ? "*" : [noProxy, "127.0.0.1"].filter(Boolean).join(",");
+          runtime.NO_PROXY = runtime.no_proxy = noProxy === "*" ? "*" : [noProxy, "127.0.0.1"].filter(Boolean).join(",");
         }
       }
+      // Atrous's skills, for this Claude Code only (never ~/.claude/skills).
       const plugin = tool === "claude" ? await claudePlugin({ home: path.dirname(accounts), env: childEnv }).catch(() => null) : null;
       const runArgs = plugin ? ["--plugin-dir", plugin, ...(team?.args ?? inputArgs)] : team?.args ?? inputArgs;
       const running = start(exe, runArgs, team?.env ?? childEnv, launchCwd);

@@ -201,13 +201,16 @@ the highlighted line shows where it will land.
 ## Accounts
 
 Interactive Claude Code 2.1.318+ launched through Atrous with two linked accounts and a
-usable launch login can use a loopback gateway. A manual selection can take effect on the
-next request. With automatic switching and "Switch accounts in running agents" enabled, a
+usable launch login can use a loopback gateway, including when Atrous installs its tmux
+helper. A manual selection can take effect on the next request. If you select an account
+after a usage warning, that warning won't switch you back on the next check. A new
+threshold crossing or a hard limit can still trigger a switch.
+With automatic switching and "Switch accounts in running agents" enabled, a
 fresh quota check at the threshold can move the next request to another linked account with
 room. A confirmed plan-quota rejection can retry once before streaming. The CLI and its
 conversation stay open. Each account with a valid token is checked every five minutes.
-Claude retains its launch profile and manages its login renewal. Agent-team launches use
-the saved-conversation handoff described below.
+Claude retains its launch profile and manages its login renewal. Enabling Claude agent
+teams in the environment or Claude settings uses the saved-conversation handoff below.
 
 Settings > Accounts picks the default for new Claude Code and Codex agents. Automatic
 switching at the configured warning threshold changes that default. With "Resume running

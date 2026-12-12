@@ -188,6 +188,54 @@ test("the usage snapshot the launchers read follows every pass, not only the fir
   assert.match(card, /saveUsageSnapshot\(/);
 });
 
+test("the sidebar publishes the same warning time across five-minute checks until usage recovers", async () => {
+  const files = new Map(), core = await accountsCore(files);
+  const source = await fs.readFile(new URL("../fedra/home/mods/usage-card/main.js", import.meta.url), "utf8");
+  const body = source.replace(/^import .*;\r?\n/gm, "").replace("export default class", "class");
+  const account = { tool: "claude", id: "default" };
+  const st = { accounts: [account], active: { claude: "default" }, auto: { enabled: true, threshold: 95 } };
+  let time = now, pct = 95, checks = 0, sharedUsage, task, selected;
+  const host = {
+    View: class {}, Date: class extends Date { static now() { return time; } },
+    TOOL_KEYS: ["claude"], accountsOf: core.accountsOf, activeOf: core.activeOf, homeOf: core.homeOf,
+    keyOf: core.keyOf, beforeFetch: core.beforeFetch, saveUsageSnapshot: core.saveUsageSnapshot, binding: core.binding,
+    readState: async () => ({ st }), currentState: () => st, publish() {}, readTextFile: async () => "{}",
+    setActive: async (_, id) => { selected = id; }, displayName: core.displayName, limitName: core.limitName,
+    shared: () => sharedUsage, setShared: (_, value) => { sharedUsage = value; },
+    readLogin: async () => ({ state: "in", fresh: true, creds: { accessToken: "fixture" } }), readEmail: async () => null,
+    fetch: async () => { checks++; return Response.json({ five_hour: { utilization: pct } }); },
+  };
+  const Card = new Function(...Object.keys(host), `${body}\nreturn UsageCard;`)(...Object.values(host));
+  const card = new Card();
+  Object.assign(card, { seen: {}, models: {}, lead: async () => true, fit() {}, redraw() {} });
+  const pass = async () => {
+    card.pass({ spawn(fn) { task = fn(); } }, {});
+    await task;
+    return JSON.parse(files.get(`${HOME}/accounts/usage.json`))["claude:default"];
+  };
+  assert.equal((await pass()).overSince, now);
+  time += 299_999;
+  await pass();
+  assert.equal(checks, 1);
+  time++; pct = 97;
+  const updated = await pass();
+  assert.equal(checks, 2);
+  assert.equal(updated.at, time);
+  assert.equal(updated.overSince, now);
+  time += 300_000; pct = 10;
+  assert.equal((await pass()).overSince, undefined);
+  time += 300_000; pct = 96;
+  assert.equal((await pass()).overSince, time);
+  st.accounts.push({ tool: "claude", id: "other" });
+  st.picked = { claude: { id: "default", by: "user", at: time + 1 } };
+  const usage = { ...sharedUsage, "claude:other": { ...entry(5), at: time } };
+  await card.autoSwitch(st, usage, card.seen);
+  assert.equal(selected, undefined);
+  usage["claude:default"] = { ...entry(100), at: time };
+  await card.autoSwitch(st, usage, card.seen);
+  assert.equal(selected, "other");
+});
+
 test("a reconnected account's numbers are asked at once, and only a new login ends a sign-in", async () => {
   const core = await accountsCore(), t = Date.now();
   // The service refused the login (401): no numbers, asked again in 5 minutes. Settings offers
@@ -430,6 +478,9 @@ for (const tool of ["codex", "claude"]) {
 test("Claude switches on the next request while keeping one CLI and its profile", { timeout: 15_000 }, async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-gateway-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // The desktop installs this helper even when there are no agent teams.
+  await fs.mkdir(path.join(root, "bin"));
+  await fs.writeFile(path.join(root, "bin", process.platform === "win32" ? "tmux.exe" : "tmux"), "");
   const accounts = path.join(root, "accounts");
   const linked = ["paid", "free"].map(id => ({ tool: "claude", id, dir: path.join(accounts, id) }));
   for (const account of linked) {
@@ -443,8 +494,8 @@ test("Claude switches on the next request while keeping one CLI and its profile"
   const routed = [];
   const labels = [];
   const code = await supervise({
-    tool: "claude", args: [], accounts, interactive: true,
-    env: { ...process.env, FIXTURE_MODE: "gateway", FIXTURE_TOOL: "claude", FIXTURE_ROOT: root, ATC_TERMINAL_ID: "fixture:1" },
+    tool: "claude", args: ["--dangerously-skip-permissions"], accounts, interactive: true,
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, FIXTURE_MODE: "gateway", FIXTURE_TOOL: "claude", FIXTURE_ROOT: root, ATC_TERMINAL_ID: "fixture:1" },
     executor: { command: process.execPath, prefix: [fileURLToPath(new URL("./fixtures/account-agent.mjs", import.meta.url))] },
     control: async args => {
       if (args[0] !== "get") { assert.equal(args[0], "label"); labels.push(args[2]); }
@@ -465,12 +516,105 @@ test("Claude switches on the next request while keeping one CLI and its profile"
   assert.ok(labels.some(label => label?.includes('"phase":"routed"')));
   const rows = (await fs.readFile(path.join(root, "runs.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
   assert.deepEqual(rows.map(row => row.type), ["start", "reply", "reply", "exit"]);
+  assert.deepEqual(rows[0].args.slice(0, 2), ["--teammate-mode", "tmux"]);
   assert.equal(rows[0].home, linked[0].dir);
   assert.equal(rows[3].home, linked[0].dir);
   for (const reply of rows.slice(1, 3)) {
     assert.equal(reply.status, 200);
     assert.equal(reply.text, "data: streaming\n\n");
   }
+});
+
+test("Claude keeps explicit agent teams and custom providers off the gateway", { timeout: 15_000 }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-gateway-modes-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const accounts = path.join(root, "accounts"), home = path.join(root, "profile");
+  await fs.mkdir(home);
+  await fs.mkdir(accounts);
+  await fs.writeFile(path.join(home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "fixture" } }));
+  const linked = ["default", "other"].map(id => ({ tool: "claude", id }));
+  await fs.writeFile(path.join(accounts, "state.json"), JSON.stringify({ active: { claude: "default" }, accounts: linked }));
+  const teams = { CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1" };
+  for (const [env, settings, expected] of [
+    [teams, {}, false],
+    [{}, { env: teams }, false],
+    [{}, { env: { ANTHROPIC_BASE_URL: "https://example.org" } }, false],
+    [{ CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0" }, {}, true],
+  ]) {
+    await fs.writeFile(path.join(home, "settings.json"), JSON.stringify(settings));
+    const code = await supervise({
+      tool: "claude", args: [], accounts, interactive: true, control: async () => ({ code: 0 }),
+      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, FIXTURE_MODE: "inspect", FIXTURE_TOOL: "claude",
+        FIXTURE_ROOT: root, ATC_TERMINAL_ID: "fixture:1", CLAUDE_CONFIG_DIR: home, ...env },
+      executor: { command: process.execPath, prefix: [fileURLToPath(new URL("./fixtures/account-agent.mjs", import.meta.url))] },
+    });
+    assert.equal(code, 0);
+    const rows = (await fs.readFile(path.join(root, "runs.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).gateway, expected);
+  }
+});
+
+test("Claude gateway preserves an open stream and a manual pick above the warning threshold", { timeout: 10_000 }, async t => {
+  const accounts = ["paid", "free"].map(id => ({ tool: "claude", id }));
+  const st = { accounts, active: { claude: "paid" }, auto: { enabled: true, resume: true, threshold: 95 } };
+  const usage = { "claude:paid": entry(90), "claude:free": entry(96) };
+  const calls = [];
+  let stream;
+  const gateway = await claudeGateway({
+    initial: accounts[0], state: async () => st, usage: async () => usage,
+    token: async account => account.id, switched: async () => {},
+    fetchUpstream: async (_url, { headers }) => {
+      calls.push(headers.get("authorization"));
+      if (calls.length > 1) return new Response("ok");
+      return new Response(new ReadableStream({
+        start(controller) { stream = controller; stream.enqueue(Buffer.from("data: first\n\n")); },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  t.after(() => gateway.close());
+  const [name, value] = gateway.env.ANTHROPIC_CUSTOM_HEADERS.split(": ");
+  const post = () => fetch(gateway.env.ANTHROPIC_BASE_URL + "/v1/messages", { method: "POST", headers: { [name]: value }, body: "{}" });
+  const reader = (await post()).body.getReader();
+  assert.equal(Buffer.from((await reader.read()).value).toString(), "data: first\n\n");
+  st.active.claude = "free";
+  st.picked = { claude: { by: "user", id: "free", at: now + 1 } };
+  assert.equal(await (await post()).text(), "ok");
+  usage["claude:free"] = { ...entry(97), at: now + 2, overSince: now };
+  assert.equal(await (await post()).text(), "ok");
+  stream.enqueue(Buffer.from("data: last\n\n"));
+  stream.close();
+  assert.equal(Buffer.from((await reader.read()).value).toString(), "data: last\n\n");
+  assert.equal((await reader.read()).done, true);
+  assert.deepEqual(calls, ["Bearer paid", "Bearer free", "Bearer free"]);
+  // A new crossing after the selection can switch again.
+  usage["claude:free"] = { ...entry(95), at: now + 3 };
+  assert.equal(await (await post()).text(), "ok");
+  assert.equal(calls.at(-1), "Bearer paid");
+});
+
+test("Claude never replays a rejected request after live switching is disabled", async t => {
+  const accounts = ["paid", "free"].map(id => ({ tool: "claude", id }));
+  const st = { accounts, active: { claude: "paid" }, auto: { enabled: true, resume: true } };
+  const calls = [];
+  const gateway = await claudeGateway({
+    initial: accounts[0], state: async () => st, usage: async () => ({ "claude:paid": entry(50), "claude:free": entry(10) }),
+    token: async account => account.id, switched: async () => {},
+    fetchUpstream: async (_url, { headers }) => {
+      calls.push(headers.get("authorization"));
+      if (calls.length > 1) return new Response("ok");
+      st.auto.resume = false;
+      st.active.claude = "free";
+      st.picked = { claude: { by: "user", id: "free", at: now } };
+      return new Response("quota", { status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected" } });
+    },
+  });
+  t.after(() => gateway.close());
+  const [name, value] = gateway.env.ANTHROPIC_CUSTOM_HEADERS.split(": ");
+  const post = () => fetch(gateway.env.ANTHROPIC_BASE_URL + "/v1/messages", { method: "POST", headers: { [name]: value }, body: "{}" });
+  assert.equal((await post()).status, 429);
+  assert.deepEqual(calls, ["Bearer paid"]);
+  assert.equal(await (await post()).text(), "ok");
+  assert.deepEqual(calls, ["Bearer paid", "Bearer free"]);
 });
 
 test("Claude gateway authenticates loopback and retries only a confirmed quota rejection", async t => {

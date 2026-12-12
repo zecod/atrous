@@ -30,6 +30,8 @@ check; on failure, check the connection and retry.
 Settings > Accounts controls the account for new Codex and Claude Code launches.
 Eligible interactive Claude Code 2.1.318+ launches with two linked accounts use a
 local gateway and can switch accounts on the next request with the conversation open.
+Claude uses saved-conversation handoff when agent teams are enabled. Selecting an
+account after a warning keeps it selected until a new threshold crossing or hard limit.
 The Fedra sidebar checks usage every five minutes for accounts with valid access tokens.
 With automatic switching and "Switch accounts in running agents" enabled,
 new interactive launches through Atrous can resume their exact saved conversation

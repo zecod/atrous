@@ -336,9 +336,10 @@ export default class UsageCard extends View {
         }));
         for (const k of Object.keys(usage)) if (!st.accounts.some((a) => keyOf(a) === k)) delete usage[k];
         this.publishUsage(usage);
-        // The credential-free snapshot account launchers resume quota-stopped agents with: one
-        // atomic replace per completed pass.
-        await saveUsageSnapshot(usage);
+        // Share the same warning time with running gateways before changing the default.
+        const before = this.seen;
+        this.trackWarnings(currentState(), usage);
+        await saveUsageSnapshot(usage, this.seen);
         if (Object.keys(emails).length) {
           await updateState((s) => {
             let changed = false;
@@ -346,7 +347,7 @@ export default class UsageCard extends View {
             return changed;
           });
         }
-        await this.autoSwitch(currentState(), usage);
+        await this.autoSwitch(currentState(), usage, before);
       } finally {
         this.loading = false;
         this.fit();
@@ -360,28 +361,30 @@ export default class UsageCard extends View {
     });
   }
 
-  // Keep the crossing time so a manual pick can take precedence. For Claude,
-  // recheck accounts that had no verified destination when they crossed.
-  async autoSwitch(st, usage) {
-    const th = st.auto.threshold;
-    const before = this.seen;
-    if (!st.auto.enabled) {
-      this.seen = {};
-      try { localStorage.setItem("acct-seen", "{}"); } catch {}
-      return;
-    }
-    const seen = { ...before };
+  warning(a, u, threshold) {
+    const b = binding(a.tool, u, this.models[a.tool]);
+    return { b, over: b.reached || b.pct >= threshold };
+  }
+
+  // Remember when the account crossed the threshold, even as the numbers refresh.
+  trackWarnings(st, usage) {
+    const seen = st.auto.enabled ? { ...this.seen } : {};
     const now = Date.now();
-    const over = (a, u) => { const b = binding(a.tool, u, this.models[a.tool]); return { b, over: b.reached || b.pct >= th }; };
-    for (const a of st.accounts) {
+    if (st.auto.enabled) for (const a of st.accounts) {
       const u = usage[keyOf(a)];
       if (u?.login !== "in" || !u.rows?.length || !u.at || now - u.at >= FRESH || u.stale || u.error) continue;
-      const prior = before[keyOf(a)];
-      const isOver = over(a, u).over;
+      const prior = this.seen[keyOf(a)];
+      const isOver = this.warning(a, u, st.auto.threshold).over;
       seen[keyOf(a)] = { over: isOver, at: isOver && prior?.over ? prior.at : u.at };
     }
     this.seen = seen;
     try { localStorage.setItem("acct-seen", JSON.stringify(seen)); } catch {}
+  }
+
+  async autoSwitch(st, usage, before) {
+    if (!st.auto.enabled) return;
+    const now = Date.now();
+    const over = (a, u) => this.warning(a, u, st.auto.threshold);
     for (const tool of TOOL_KEYS) {
       const accs = accountsOf(st, tool).filter((a) => !a.pending && usage[keyOf(a)]?.login === "in");
       if (accs.length < 2) continue;
@@ -392,7 +395,7 @@ export default class UsageCard extends View {
       const last = st.picked?.[tool];
       if (!isOver) continue;
       if (tool === "claude") {
-        if (last?.by === "user" && last.at >= seen[keyOf(cur)]?.at) continue;
+        if (!b.reached && last?.by === "user" && last.at >= this.seen[keyOf(cur)]?.at) continue;
       } else if (before[keyOf(cur)]?.over) continue;
       if (last?.by === "auto" && now - (last.at ?? 0) < 10 * 60000) continue;
       const i = accs.findIndex((a) => a.id === cur.id);
