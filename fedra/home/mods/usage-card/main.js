@@ -33,7 +33,7 @@
 // - Automatic switching (Settings > Accounts): when the active account's binding limit (5-hour,
 //   weekly, or the weekly limit of the Claude model in settings.json) crosses the threshold, or the
 //   service says the limit is reached, the next logged-in account with room becomes active for new
-//   agents, with a toast. Claude's gateway also reads the snapshot before each request.
+//   agents, with a toast. The gateway also reads the snapshot before each request.
 //   A manual pick made while an account is already over the threshold takes precedence.
 //   setActive switches only if the account it saw is still
 //   active (a pick made meanwhile wins), and never twice within 10 minutes.
@@ -137,14 +137,14 @@ async function fetchCodex(tokens) {
     headers: { Authorization: `Bearer ${tokens.access_token}`, "ChatGPT-Account-Id": tokens.account_id ?? "", Accept: "application/json", "User-Agent": "atrous-usage-card" },
   });
   if (r.status === 401) return { http: 401, error: "Login expired" };
-  if (r.status === 429) return { http: 429, error: "Rate limited · retrying in a few minutes", retry: Math.max(SOON * 4, retryAfter(r)) };
+  if (r.status === 429) return { http: 429, error: "Rate limited · retrying in a few minutes", retry: Math.max(EVERY, retryAfter(r)) };
   if (!r.ok) return { http: r.status, error: `Usage unavailable (${r.status})` };
   const d = await r.json();
-  const rows = [d.rate_limit?.primary_window, d.rate_limit?.secondary_window].filter(Boolean).map((w) => {
+  const rows = [d.rate_limit?.primary_window, d.rate_limit?.secondary_window].filter(w => Number.isFinite(w?.used_percent) && w.used_percent >= 0).map((w) => {
     const label = windowLabel(w.limit_window_seconds);
-    return { kind: label === "Week" ? "week" : "session", label, short: label === "Week" ? "W" : label, pct: w.used_percent ?? 0, resets: w.reset_at ? w.reset_at * 1000 : null };
+    return { kind: label === "Week" ? "week" : "session", label, short: label === "Week" ? "W" : label, pct: w.used_percent, resets: w.reset_at ? w.reset_at * 1000 : null };
   });
-  return { rows, plan: cap(d.plan_type ?? ""), blocked: Boolean(d.rate_limit?.limit_reached) };
+  return { rows, plan: cap(d.plan_type ?? ""), blocked: Boolean(d.rate_limit?.limit_reached || d.rate_limit?.allowed === false) };
 }
 
 export default class UsageCard extends View {
@@ -265,7 +265,7 @@ export default class UsageCard extends View {
       while (this.handoffSeen.size > 150) this.handoffSeen.delete(this.handoffSeen.values().next().value);
       if (event.phase === "routed") {
         await setActive(event.tool, event.to, "auto", event.from, event.previousPickAt);
-        notify({ title: `Claude Code switched to ${event.name}`, body: "The conversation is still open in the same terminal.", timeout: 9000 });
+        notify({ title: `${TOOLS[event.tool].name} switched to ${event.name}`, body: "The conversation is still open in the same terminal.", timeout: 9000 });
       } else if (event.phase === "resumed") {
         await setActive(event.tool, event.to, "auto", event.from);
         notify({ title: `${TOOLS[event.tool].name} resumed on ${event.name}`, body: "The same saved conversation continues in its terminal.", timeout: 9000 });
@@ -360,8 +360,7 @@ export default class UsageCard extends View {
     });
   }
 
-  // Keep the crossing time so a manual pick can take precedence. For Claude,
-  // recheck accounts that had no verified destination when they crossed.
+  // Keep the crossing time so a manual pick can take precedence. Recheck accounts that had no verified destination when they crossed.
   async autoSwitch(st, usage) {
     const th = st.auto.threshold;
     const before = this.seen;
@@ -391,20 +390,17 @@ export default class UsageCard extends View {
       const { b, over: isOver } = over(cur, cu);
       const last = st.picked?.[tool];
       if (!isOver) continue;
-      if (tool === "claude") {
-        if (last?.by === "user" && last.at >= seen[keyOf(cur)]?.at) continue;
-      } else if (before[keyOf(cur)]?.over) continue;
+      if (last?.by === "user" && last.at >= seen[keyOf(cur)]?.at) continue;
       if (last?.by === "auto" && now - (last.at ?? 0) < 10 * 60000) continue;
       const i = accs.findIndex((a) => a.id === cur.id);
       const order = [...accs.slice(i + 1), ...accs.slice(0, Math.max(0, i))].filter((a) => a.id !== cur.id);
-      let pick = null, unknown = null;
+      let pick = null;
       for (const a of order) {
         const u = usage[keyOf(a)];
         if (u?.rows?.length) {
-          if ((tool === "codex" || !u.stale && !u.error && now - (u.at ?? 0) <= FRESH) && !over(a, u).over) { pick = a; break; }
-        } else unknown ??= a;
+          if (!u.stale && !u.error && now - (u.at ?? 0) <= FRESH && !over(a, u).over) { pick = a; break; }
+        }
       }
-      if (tool === "codex") pick ??= unknown;
       const curName = displayName(cur, cu.who);
       const why = b.reached && b.pct < 100 ? "hit its limit" : `reached ${Math.round(b.pct)}% of its ${limitName(b)} limit`;
       if (!pick) {
@@ -416,9 +412,7 @@ export default class UsageCard extends View {
       const pickName = displayName(pick, usage[keyOf(pick)]?.who);
       notify({
         title: `${TOOLS[tool].name}: switched to ${pickName}`,
-        body: tool === "claude"
-          ? `${curName} ${why}. New launches and eligible open conversations can use ${pickName}.`
-          : `${curName} ${why}. New agents start on ${pickName}; running agents continue until their own quota is exhausted.`,
+        body: `${curName} ${why}. New launches and eligible open conversations can use ${pickName}.`,
         level: "warning",
         timeout: 15000,
         icon: TOOLS[tool].icon,
@@ -427,11 +421,11 @@ export default class UsageCard extends View {
     }
   }
 
-  // A click on another account's line selects it for new launches and the Claude gateway.
+  // A click on another account's line selects it for new launches and the gateway.
   use(a, cx) {
     cx.spawn(async (cx) => {
       const next = await setActive(a.tool, a.id, "user");
-      if (next) notify({ title: `${TOOLS[a.tool].name}: using ${displayName(a)}`, body: a.tool === "claude" ? "Open conversations using the Atrous gateway can switch on their next request." : "New agents start on this account.", level: "info", timeout: 6000, icon: TOOLS[a.tool].icon });
+      if (next) notify({ title: `${TOOLS[a.tool].name}: using ${displayName(a)}`, body: "Open conversations using the Atrous gateway can switch on their next request.", level: "info", timeout: 6000, icon: TOOLS[a.tool].icon });
       this.lastActive = JSON.stringify(currentState().active);
       this.fit();
       this.pass(cx, {});

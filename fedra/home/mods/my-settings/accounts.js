@@ -594,7 +594,7 @@ export class AccountsPage extends View {
       .child(v_flex().flex_1().min_w(0).gap(3)
         .child(div().text_size(14).text_color(t.foreground).child("Switch accounts automatically"))
         .child(div().text_size(12.5).line_height("18px").text_color(t.dim)
-          .child(`At ${th}% of the limit, select the next account with room for new agents and eligible open Claude conversations.`)))
+          .child(`At ${th}% of the limit, select the next account with room for new agents and eligible open conversations.`)))
       .child(h_flex().flex_none().gap(14).items_center()
         .child(stepper)
         .child(this.toggle(t, "ac-auto", on, (_e, cx) => this.toggleAuto(cx))));
@@ -626,7 +626,7 @@ export class AccountsPage extends View {
         .child(v_flex().flex_1().min_w(0).gap(3)
           .child(div().text_size(14).text_color(t.foreground).child("Switch accounts in running agents"))
           .child(div().text_size(12.5).line_height("18px").text_color(t.dim)
-            .child("Claude Code can switch on its next request while the conversation stays open. Codex can resume on another account after a confirmed quota limit.")))
+            .child("Claude Code and Codex can switch on the next request while the conversation stays open.")))
         .child(this.toggle(t, "ac-resume", st.auto.enabled && st.auto.resume, (_e, cx) => { if (st.auto.enabled) this.toggleResume(cx); } ).when(!st.auto.enabled, el => el.opacity(0.45))));
   }
 }

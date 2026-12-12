@@ -8,6 +8,7 @@ import { spawn } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { randomUUID } from "node:crypto";
 import { binding, chooseAccount, claudeRecord, claudeQuotaRecord, codexRecord, quotaMessage, recovered, resumeArgs, UUID } from "./handoff.mjs";
+import { codexGateway, codexLogin, codexOverrides } from "./codex-gateway.mjs";
 import { claudeGateway, claudeOauth, freshClaudeToken } from "./claude-gateway.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -494,6 +495,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         }
         canMonitor = ![settings, ...await Promise.all(files.map(readJson))].some(overridesClaudeAuth);
       }
+      if (canMonitor && tool === "codex" && await codexOverrides(home, launchCwd, args, env)) canMonitor = false;
       let privateDir, inputArgs = launchArgs, reader;
       if (canMonitor) {
         const root = path.join(path.dirname(accounts), "data/account-runs");
@@ -516,25 +518,37 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
       // Not in launchArgs: a handoff resumes with the person's own options, and adds these again.
       const team = tool === "claude" && interactive
         ? await teammatePanes({ args: inputArgs, env: childEnv, config: home, cwd: launchCwd, home: path.dirname(accounts) }) : null;
-      // Atrous's skills, for this Claude Code only (never ~/.claude/skills).
-      if (canMonitor && tool === "claude" && !team && !childEnv.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS) {
-        const linked = st?.accounts?.filter(a => a.tool === "claude" && !a.pending);
-        const oauth = async a => await valid(a) ? claudeOauth(a, homeFor(a)) : null;
-        const login = canMonitor && linked?.some(a => a.id !== account.id) ? await oauth(account) : null;
-        if (login?.refreshToken || freshClaudeToken(login)) {
-          gateway = await claudeGateway({ initial: account, state, usage, token: async a => freshClaudeToken(await oauth(a)), fetchUpstream,
-            switched: (from, to, previousPickAt) => {
-              gatewayLabels = gatewayLabels.then(async () => {
-                await label("atrous-account", `claude:${to.id}`);
-                await label("atrous.account.handoff", JSON.stringify({ id: randomUUID(), phase: "routed", tool, from: from.id, to: to.id, name: title(to), previousPickAt }));
-              }).catch(() => {});
-            },
-          });
-          Object.assign(childEnv, gateway.env);
+      const multiple = st?.accounts?.some(a => a.tool === tool && !a.pending && a.id !== account.id);
+      if (canMonitor && multiple) {
+        const switched = (from, to, previousPickAt) => {
+          gatewayLabels = gatewayLabels.then(async () => {
+            await label("atrous-account", `${tool}:${to.id}`);
+            await label("atrous.account.handoff", JSON.stringify({ id: randomUUID(), phase: "routed", tool, from: from.id, to: to.id, name: title(to), previousPickAt }));
+          }).catch(() => {});
+        };
+        const options = { initial: account, state, usage, switched, fetchUpstream };
+        if (tool === "codex") {
+          const token = async a => await valid(a) ? codexLogin(homeFor(a)) : null;
+          if (await token(account)) {
+            gateway = await codexGateway({ ...options, token });
+            inputArgs = [...gateway.args, ...inputArgs];
+          }
+        } else if (!childEnv.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS) {
+          const oauth = async a => await valid(a) ? claudeOauth(a, homeFor(a)) : null;
+          const login = await oauth(account);
+          if (login?.refreshToken || freshClaudeToken(login)) {
+            gateway = await claudeGateway({ ...options, token: async a => freshClaudeToken(await oauth(a)) });
+          }
+        }
+        if (gateway) {
+          // teammatePanes prepares a copy of the environment even for solo sessions.
+          const runtime = team?.env ?? childEnv;
+          Object.assign(runtime, gateway.env);
           const noProxy = env.no_proxy || env.NO_PROXY;
-          childEnv.NO_PROXY = childEnv.no_proxy = noProxy === "*" ? "*" : [noProxy, "127.0.0.1"].filter(Boolean).join(",");
+          runtime.NO_PROXY = runtime.no_proxy = noProxy === "*" ? "*" : [noProxy, "127.0.0.1"].filter(Boolean).join(",");
         }
       }
+      // Atrous's skills, for this Claude Code only (never ~/.claude/skills).
       const plugin = tool === "claude" ? await claudePlugin({ home: path.dirname(accounts), env: childEnv }).catch(() => null) : null;
       const runArgs = plugin ? ["--plugin-dir", plugin, ...(team?.args ?? inputArgs)] : team?.args ?? inputArgs;
       const running = start(exe, runArgs, team?.env ?? childEnv, launchCwd);

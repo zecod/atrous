@@ -95,7 +95,7 @@ export function claudeQuotaRecord(row, session) {
 }
 
 const CODEX_VALUES = new Set(["-c", "--config", "-m", "--model", "-p", "--profile", "-s", "--sandbox", "-a", "--ask-for-approval", "-C", "--cd", "--add-dir", "--enable", "--disable", "--local-provider"]);
-const CODEX_FLAGS = new Set(["--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--approve-for-me", "--search", "--no-alt-screen", "--no-daemon", "--strict-config", "--oss", "--full-auto"]);
+const CODEX_FLAGS = new Set(["--yolo", "--dangerously-bypass-approvals-and-sandbox", "--dangerously-bypass-hook-trust", "--approve-for-me", "--search", "--no-alt-screen", "--no-daemon", "--strict-config", "--oss", "--full-auto"]);
 const CLAUDE_VALUES = new Set(["--model", "--effort", "--agent", "--permission-mode", "--permission-prompt-tool", "--append-system-prompt", "--append-system-prompt-file", "--system-prompt", "--system-prompt-file", "--system-prompt-snapshot", "--settings", "--setting-sources", "--fallback-model", "--max-budget-usd", "--name", "-n", "--debug-file"]);
 const CLAUDE_MANY = new Set(["--add-dir", "--allowedTools", "--allowed-tools", "--disallowedTools", "--disallowed-tools", "--tools", "--mcp-config", "--plugin-dir"]);
 const CLAUDE_FLAGS = new Set(["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions", "--chrome", "--no-chrome", "--strict-mcp-config", "--disable-slash-commands", "--verbose", "--bare", "--safe-mode"]);

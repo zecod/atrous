@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { binding, chooseAccount, quotaMessage, codexRecord, claudeRecord, claudeQuotaRecord, resumeArgs, CONTINUE, FRESH_MS } from "../fedra/home/accounts/handoff.mjs";
 import { supervise, codexSession, invocation, exactResume, claudeModel, pruneRuns } from "../fedra/home/accounts/launch.mjs";
+import { codexGateway, codexLogin, codexOverrides } from "../fedra/home/accounts/codex-gateway.mjs";
 import { claudeGateway } from "../fedra/home/accounts/claude-gateway.mjs";
 const id = "019a0000-0000-7000-8000-000000000001";
 const now = Date.now();
@@ -427,41 +428,49 @@ for (const tool of ["codex", "claude"]) {
   test(`${tool}: the terminal comes back after a reboot on its exact conversation`, { timeout: 15_000 }, t => fixture(t, tool, "relabel"));
 }
 
-test("Claude switches on the next request while keeping one CLI and its profile", { timeout: 15_000 }, async t => {
+for (const tool of ["claude", "codex"]) test(`${tool} switches on the next request while keeping one CLI and its profile`, { timeout: 15_000 }, async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-gateway-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const accounts = path.join(root, "accounts");
-  const linked = ["paid", "free"].map(id => ({ tool: "claude", id, dir: path.join(accounts, id) }));
+  const linked = ["paid", "free"].map(id => ({ tool, id, dir: path.join(accounts, id) }));
   for (const account of linked) {
     await fs.mkdir(account.dir, { recursive: true });
     await fs.writeFile(path.join(account.dir, ".atrous-account.json"), "{}");
-    await fs.writeFile(path.join(account.dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: `${account.id}-fixture` } }));
+    if (tool === "codex") {
+      const tokens = { access_token: `${account.id}-fixture`, account_id: `${account.id}-id` };
+      await fs.writeFile(path.join(account.dir, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens }));
+    } else await fs.writeFile(path.join(account.dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: `${account.id}-fixture` } }));
   }
   await fs.writeFile(path.join(accounts, "profile.mjs"), "");
-  await fs.writeFile(path.join(accounts, "state.json"), JSON.stringify({ active: { claude: "paid" }, auto: { enabled: true, resume: true, threshold: 95 }, accounts: linked }));
-  await fs.writeFile(path.join(accounts, "usage.json"), JSON.stringify({ "claude:paid": entry(90), "claude:free": entry(10) }));
+  await fs.writeFile(path.join(accounts, "state.json"), JSON.stringify({ active: { [tool]: "paid" }, auto: { enabled: true, resume: true, threshold: 95 }, accounts: linked }));
+  await fs.writeFile(path.join(accounts, "usage.json"), JSON.stringify({ [`${tool}:paid`]: entry(90), [`${tool}:free`]: entry(10) }));
   const routed = [];
   const labels = [];
   const code = await supervise({
-    tool: "claude", args: [], accounts, interactive: true,
-    env: { ...process.env, FIXTURE_MODE: "gateway", FIXTURE_TOOL: "claude", FIXTURE_ROOT: root, ATC_TERMINAL_ID: "fixture:1" },
+    tool, args: [], accounts, interactive: true,
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, FIXTURE_MODE: "gateway", FIXTURE_TOOL: tool, FIXTURE_ROOT: root, ATC_TERMINAL_ID: "fixture:1" },
     executor: { command: process.execPath, prefix: [fileURLToPath(new URL("./fixtures/account-agent.mjs", import.meta.url))] },
     control: async args => {
       if (args[0] !== "get") { assert.equal(args[0], "label"); labels.push(args[2]); }
       return { code: 0 };
     },
     fetchUpstream: async (url, options) => {
-      assert.equal(url, "https://api.anthropic.com/v1/messages?beta=true");
+      if (tool === "codex") {
+        assert.equal(url, "https://chatgpt.com/backend-api/codex/responses");
+        assert.equal(options.headers.get("chatgpt-account-id"), routed.length ? "free-id" : "paid-id");
+      } else {
+        assert.equal(url, "https://api.anthropic.com/v1/messages?beta=true");
+        assert.equal(options.headers.get("anthropic-beta"), "test-beta,oauth-2025-04-20");
+      }
       assert.equal(options.headers.get("x-atrous-gateway"), null);
-      assert.equal(options.headers.get("anthropic-beta"), "test-beta,oauth-2025-04-20");
-      assert.deepEqual(JSON.parse(options.body), { model: "claude-sonnet", stream: true });
+      assert.deepEqual(JSON.parse(options.body), { model: tool === "codex" ? "gpt-5.4" : "claude-sonnet", stream: true });
       routed.push(options.headers.get("authorization"));
       return new Response("data: streaming\n\n", { headers: { "content-type": "text/event-stream" } });
     },
   });
   assert.equal(code, 0);
   assert.deepEqual(routed, ["Bearer paid-fixture", "Bearer free-fixture"]);
-  assert.ok(labels.includes("atrous-account=claude:free"));
+  assert.ok(labels.includes(`atrous-account=${tool}:free`));
   assert.ok(labels.some(label => label?.includes('"phase":"routed"')));
   const rows = (await fs.readFile(path.join(root, "runs.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
   assert.deepEqual(rows.map(row => row.type), ["start", "reply", "reply", "exit"]);
@@ -514,4 +523,55 @@ test("Claude gateway authenticates loopback and retries only a confirmed quota r
   assert.equal(response.status, 200);
   assert.equal(await response.text(), "ok");
   assert.deepEqual(calls, ["Bearer paid-fixture", "Bearer paid-fixture", "Bearer free-fixture"]);
+});
+
+test("Codex skips expired logins and respects custom providers", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-codex-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const payload = Buffer.from(JSON.stringify({ exp: 1 })).toString("base64url");
+  await fs.writeFile(path.join(home, "auth.json"), JSON.stringify({ tokens: { account_id: "old", access_token: `test.${payload}.sample` } }));
+  assert.equal(await codexLogin(home), null);
+  assert.equal(await codexOverrides(home, home, ["-c", 'model_provider="custom"'], {}), true);
+  assert.equal(await codexOverrides(home, home, [], { OPENAI_BASE_URL: "https://example.com" }), true);
+  await fs.writeFile(path.join(home, "config.toml"), 'model_provider = "custom"');
+  assert.equal(await codexOverrides(home, home, [], {}), true);
+});
+
+test("Codex retries only a rejected quota with fresh room and honors manual picks", async t => {
+  const accounts = ["paid", "free"].map(id => ({ tool: "codex", id }));
+  const st = { accounts, active: { codex: "paid" }, auto: { enabled: true, resume: true, threshold: 95 } };
+  const usage = { "codex:paid": entry(90), "codex:free": { ...entry(5), stale: true } };
+  const calls = [];
+  let rejection = "rate_limit_exceeded";
+  const gateway = await codexGateway({
+    initial: accounts[0], state: async () => st, usage: async () => usage,
+    token: async account => ({ access_token: account.id, account_id: account.id + "-id" }),
+    switched: async () => {},
+    fetchUpstream: async (_url, { headers }) => {
+      const id = headers.get("chatgpt-account-id");
+      calls.push(id);
+      if (id === "paid-id" && rejection) return Response.json({ error: { type: rejection } }, { status: 429 });
+      return new Response("ok");
+    },
+  });
+  t.after(() => gateway.close());
+  const base = JSON.parse(gateway.args.find(value => value.startsWith("model_providers.atrous.base_url=")).split("=")[1]);
+  const post = () => fetch(base + "/responses", {
+    method: "POST", headers: { "x-atrous-gateway": gateway.env.ATROUS_GATEWAY_TOKEN }, body: "{}",
+  });
+  assert.equal((await post()).status, 429);
+  usage["codex:paid"] = entry(96);
+  rejection = null;
+  assert.equal(await (await post()).text(), "ok");
+  assert.deepEqual(calls, ["paid-id", "paid-id"]);
+  usage["codex:paid"] = entry(90);
+  usage["codex:free"].stale = false;
+  rejection = "usage_limit_reached";
+  assert.equal(await (await post()).text(), "ok");
+  assert.deepEqual(calls.slice(2), ["paid-id", "free-id"]);
+  st.auto.enabled = false;
+  st.picked = { codex: { by: "user", id: "paid", at: Date.now() } };
+  rejection = null;
+  assert.equal(await (await post()).text(), "ok");
+  assert.equal(calls.at(-1), "paid-id");
 });

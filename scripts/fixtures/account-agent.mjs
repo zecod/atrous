@@ -14,18 +14,20 @@ const record = row => fs.appendFile(path.join(root, "runs.jsonl"), JSON.stringif
 await record({ type: "start", home, args, resumed, cwd: process.cwd(), account: env.ATROUS_ACCOUNT });
 if (env.FIXTURE_MODE === "gateway") {
   const request = async () => {
-    const [name, value] = env.ANTHROPIC_CUSTOM_HEADERS.split(": ");
-    const response = await fetch(`${env.ANTHROPIC_BASE_URL}/v1/messages?beta=true`, {
+    const codex = tool === "codex";
+    const [name, value] = codex ? ["x-atrous-gateway", env.ATROUS_GATEWAY_TOKEN] : env.ANTHROPIC_CUSTOM_HEADERS.split(": ");
+    const base = codex ? JSON.parse(args.find(arg => arg.startsWith("model_providers.atrous.base_url=")).split("=")[1]) : env.ANTHROPIC_BASE_URL;
+    const response = await fetch(base + (codex ? "/responses" : "/v1/messages?beta=true"), {
       method: "POST",
-      headers: { [name]: value, authorization: "Bearer paid-fixture", "anthropic-beta": "test-beta", "content-type": "application/json" },
-      body: JSON.stringify({ model: "claude-sonnet", stream: true }),
+      headers: { [name]: value, authorization: "Bearer paid-fixture", "chatgpt-account-id": "paid-id", "anthropic-beta": "test-beta", "content-type": "application/json" },
+      body: JSON.stringify({ model: codex ? "gpt-5.4" : "claude-sonnet", stream: true }),
     });
     await record({ type: "reply", status: response.status, text: await response.text() });
   };
   await request();
   const file = path.join(root, "accounts", "usage.json");
   const usage = JSON.parse(await fs.readFile(file, "utf8"));
-  usage["claude:paid"].rows[0].pct = 96;
+  usage[`${tool}:paid`].rows[0].pct = 96;
   await fs.writeFile(file, JSON.stringify(usage));
   await request();
   await record({ type: "exit", home });
