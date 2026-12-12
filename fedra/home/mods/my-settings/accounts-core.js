@@ -121,10 +121,11 @@ export function updateState(edit) {
 // quota-stopped agent resumes on. Credential-free: per account, its login state and limits, when
 // they were read, and whether they're stale or failed. Replaced on every pass of the usage card
 // (writeTextFile replaces only the text it was given, so read it first). True when written.
-export async function saveUsageSnapshot(usage) {
+export async function saveUsageSnapshot(usage, warnings = {}) {
   const file = `${accountsDir()}/usage.json`;
   const text = JSON.stringify(Object.fromEntries(Object.entries(usage ?? {}).map(([key, u]) => [key,
-    { login: u.login, rows: u.rows ?? [], blocked: Boolean(u.blocked), at: u.at ?? null, stale: Boolean(u.stale), error: Boolean(u.error) }])));
+    { login: u.login, rows: u.rows ?? [], blocked: Boolean(u.blocked), at: u.at ?? null, stale: Boolean(u.stale), error: Boolean(u.error),
+      overSince: warnings[key]?.over ? warnings[key].at : undefined }])));
   for (let attempt = 0; attempt < 3; attempt++) {
     const now = await readTextFile(file).catch(() => null);
     if (now === text) return true;

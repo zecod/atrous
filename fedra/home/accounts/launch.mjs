@@ -24,6 +24,7 @@ const CLAUDE_OVERRIDES = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPI
   "CLAUDE_CODE_USE_MANTLE"];
 const overridesClaudeAuth = settings => settings?.apiKeyHelper || settings?.forceLoginMethod === "console" ||
   CLAUDE_OVERRIDES.some(key => settings?.env?.[key]);
+const agentTeamsEnabled = env => /^(?:1|true|yes|on)$/i.test(env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS);
 
 export function invocation(tool, command, args, platform = process.platform) {
   if (platform !== "win32" || /\.exe$/i.test(command)) return { command, args };
@@ -484,7 +485,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         // Older clients launch unchanged rather than guessing at shell quoting/schema support.
         canMonitor = Boolean(match && (Number(match[1]) > 2 || Number(match[1]) === 2 && (Number(match[2]) > 1 || Number(match[2]) === 1 && Number(match[3]) >= 318)));
       }
-      let settings;
+      let settings, agentTeams = agentTeamsEnabled(childEnv);
       if (canMonitor && tool === "claude") {
         settings = await suppliedClaudeSettings(launchArgs);
         const files = [path.join(home, "settings.json"), path.join(home, "settings.local.json")];
@@ -493,7 +494,9 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
           files.push(path.join(dir, ".claude/settings.json"), path.join(dir, ".claude/settings.local.json"));
           if (dir === path.dirname(dir)) break;
         }
-        canMonitor = ![settings, ...await Promise.all(files.map(readJson))].some(overridesClaudeAuth);
+        const sources = [settings, ...await Promise.all(files.map(readJson))];
+        canMonitor = !sources.some(overridesClaudeAuth);
+        agentTeams ||= sources.some(s => agentTeamsEnabled(s?.env));
       }
       if (canMonitor && tool === "codex" && await codexOverrides(home, launchCwd, args, env)) canMonitor = false;
       let privateDir, inputArgs = launchArgs, reader;
@@ -533,7 +536,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
             gateway = await codexGateway({ ...options, token });
             inputArgs = [...gateway.args, ...inputArgs];
           }
-        } else if (!childEnv.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS) {
+        } else if (!agentTeams) {
           const oauth = async a => await valid(a) ? claudeOauth(a, homeFor(a)) : null;
           const login = await oauth(account);
           if (login?.refreshToken || freshClaudeToken(login)) {

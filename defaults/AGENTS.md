@@ -208,7 +208,12 @@ The CLI retains its launch profile and manages its login renewal. Account select
 to model requests. The CLI's own login display and other services can still show the launch
 account. API keys, custom providers and noninteractive commands use their existing settings.
 
-A manual account selection can take effect on the next request. With automatic switching
+The Atrous tmux helper works alongside the gateway. Enabling Claude agent teams in the
+environment or Claude settings uses the saved-conversation handoff below.
+
+A manual account selection can take effect on the next request. If you select an account
+after a usage warning, that warning won't switch you back on the next check. A new
+threshold crossing or a hard limit can still trigger a switch. With automatic switching
 and "Switch accounts in running agents" enabled (`auto.enabled` and `auto.resume`), reaching
 the threshold moves the next request to a linked account with verified room. A confirmed
 quota rejection can retry once before streaming. The conversation stays open. Fedra checks
