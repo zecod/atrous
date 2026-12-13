@@ -43,7 +43,7 @@ fn main() {
     let mut build = Command::new(&zig);
     // Baseline CPU, never this machine's: atc is copied to other machines
     // (releases, `atc machine add`), whose CPUs may lack this one's features.
-    build.current_dir(&src).args(["build", "-Demit-lib-vt", "-Doptimize=ReleaseFast", "-Dcpu=baseline"]);
+    build.current_dir(&src).args(["build", "-Demit-lib-vt", "-Demit-xcframework=false", "-Doptimize=ReleaseFast", "-Dcpu=baseline"]);
     if let Some(path) = clean_path {
         build.env("PATH", path);
     }

@@ -51,7 +51,8 @@ rm -rf "$helper.old"
 [[ -e $helper ]] && mv "$helper" "$helper.old"
 mv "$helper.new" "$helper"
 rm -rf "$helper.old" 2>/dev/null || true
-codesign --force --sign - "$app"
+# The same stable identity as the core (core/scripts/mac-identity), so privacy grants survive rebuilds.
+codesign --force --sign "${ATROUS_SIGN_IDENTITY:-$(bash core/scripts/mac-identity)}" "$app"
 ln -sfn "$app/Contents/MacOS/Atrous" "$HOME/.local/bin/atrous"
 # atc for shells outside Atrous (terminals Atrous starts have it on PATH);
 # a file someone put there is left alone.
@@ -60,3 +61,10 @@ if [[ ! -e $HOME/.local/bin/atc || -L $HOME/.local/bin/atc ]]; then
 fi
 /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$app"
 echo "Installed $app. Quit and reopen Atrous to use the new build."
+# A core still running from the files just replaced keeps its terminals, but macOS can no longer
+# verify its code, so privacy grants (Documents, Desktop) stop applying to it and its agents get
+# "Operation not permitted". Stopping it lets the app start the new one.
+if pgrep -f "Atrous Core.app/Contents/MacOS/atrous-core" >/dev/null 2>&1; then
+  echo "Atrous Core is still running from the replaced files: agents in it may be blocked from ~/Documents."
+  echo "To restart it (this ends running agents): quit Atrous, run 'atc server stop', reopen Atrous."
+fi
