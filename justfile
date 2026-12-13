@@ -68,7 +68,7 @@ test-base *args:
 
 [linux]
 test:
-    node --test scripts/accounts.test.mjs scripts/tmux.test.mjs scripts/skills.test.mjs
+    node --test scripts/accounts.test.mjs scripts/tmux.test.mjs scripts/skills.test.mjs scripts/nest.test.mjs
     bun install --frozen-lockfile
     bun run test:scripts
     cargo test --locked -p atrous -p herdr-shell
@@ -77,7 +77,7 @@ test:
 [macos]
 [windows]
 test:
-    node --test scripts/accounts.test.mjs scripts/tmux.test.mjs scripts/skills.test.mjs
+    node --test scripts/accounts.test.mjs scripts/tmux.test.mjs scripts/skills.test.mjs scripts/nest.test.mjs
     bun install --frozen-lockfile
     bun run test:scripts
     cargo test --locked -p atrous -p herdr-shell

@@ -23,8 +23,8 @@ The installer copies Fedra's layout, mods, account launchers and agent skills in
 
 **Sidebar**
 - **Projects and agents:** projects show as folders, with their agents underneath in a tree. Each agent row shows its session title, a spinner while working and a dot otherwise, plus tokens/s for its last finished turn.
-- **Worktrees** nest under their repo, each with its own agents. Clicking a project or its folder icon folds what's inside.
-- **Add a project:** the **+** opens a dialog to browse to a folder, clone from a URL, create an empty project, or make a new worktree. Worktrees are created in the background with a progress line.
+- **Worktrees** nest under their repo, each with its own agents. **Projects inside a project's folder** nest under it the same way (`pocketnote/backend` under `pocketnote`), at any depth. Clicking a project or its folder icon folds what's inside; a folded project counts the agents of everything under it.
+- **Add a project:** the **+** opens a dialog to browse to a folder, clone from a URL, create an empty project, or make a new worktree. Worktrees are created in the background with a progress line. A folder browsed to that holds projects of its own (subfolders with `.git`, `package.json`, an Xcode project, Gradle, Cargo and the like; inside a git checkout, only nested checkouts) lists them, ticked: each becomes its own space under the folder's, and the folder's space stays one whose agents see all of them.
 - **Right-click an agent** to copy its agent ID (`atc send/wait/read <id>` lets another agent talk to it), its session ID, or a ready-made note for another agent; or to move it into the current tab (left/right/top/bottom/new tab).
 - **Drag to split:** drag an agent, a tab or a pane header onto the terminal area to split it there, Windows-snap style.
 - **Usage card:** Claude Code and Codex plan limits (5-hour, week, per-model), refresh and collapse buttons, numbers aligned. It works with several accounts.
