@@ -515,3 +515,19 @@ test("Claude gateway authenticates loopback and retries only a confirmed quota r
   assert.equal(await response.text(), "ok");
   assert.deepEqual(calls, ["Bearer paid-fixture", "Bearer paid-fixture", "Bearer free-fixture"]);
 });
+
+// macOS: Claude Code keys its Keychain login by CLAUDE_CONFIG_DIR, so the main account must run with the
+// variable as the person left it (unset), never pointed at ~/.claude, or it asks to log in again.
+for (const tool of ["claude", "codex"]) test(`${tool}: the main account leaves its config variable unset`, { timeout: 15_000 }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-main-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const accounts = path.join(root, "accounts"), out = path.join(root, "env.json"), name = tool === "codex" ? "CODEX_HOME" : "CLAUDE_CONFIG_DIR";
+  await fs.mkdir(accounts);
+  await fs.writeFile(path.join(accounts, "state.json"), JSON.stringify({ active: { [tool]: "default" }, accounts: [] }));
+  const env = { ...process.env };
+  delete env.CLAUDE_CONFIG_DIR; delete env.CODEX_HOME; delete env.ATC_TERMINAL_ID;
+  const script = `if (!process.argv.includes("--version") && !process.argv.includes("--help")) require("fs").writeFileSync(${JSON.stringify(out)}, JSON.stringify({ value: process.env[${JSON.stringify(name)}] ?? null }))`;
+  const code = await supervise({ tool, args: [], accounts, env, interactive: false, executor: { command: process.execPath, prefix: ["-e", script, "--"] }, control: async () => ({ code: 0 }) });
+  assert.equal(code, 0);
+  assert.equal(JSON.parse(await fs.readFile(out, "utf8")).value, null);
+});
