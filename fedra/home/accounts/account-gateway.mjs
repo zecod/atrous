@@ -22,7 +22,7 @@ function sendError(res, status, message) {
   res.end(JSON.stringify({ type: "error", error: { type: "api_error", message } }));
 }
 
-export async function accountGateway(provider, { initial, state, usage, token, switched, fetchUpstream = fetch }) {
+export async function accountGateway(provider, { initial, state, usage, token, switched, acceptsPane, fetchUpstream = fetch }) {
   const { tool } = provider;
   const secret = randomBytes(32).toString("hex");
   let current = initial;
@@ -31,12 +31,19 @@ export async function accountGateway(provider, { initial, state, usage, token, s
   const rejected = new Map();
 
   // Only selection is serialized. A streaming request keeps the account it started with.
-  function select(model, originalAuth, { canSwitch, failedAccount } = {}) {
+  function select(model, originalAuth, { canSwitch, failed } = {}) {
     const operation = selecting.then(async () => {
       const [st, snapshot] = await Promise.all([state(), usage()]);
-      for (const [id, failed] of rejected) {
+      const failedAccount = failed?.account;
+      const picked = st?.picked?.[tool];
+      // Another worker can switch the whole conversation while this request
+      // is pending. A late rejection must never undo a newer manual choice.
+      if (failed && (failed.pick !== lastPick || picked?.by === "user" && picked.at !== lastPick)) {
+        return { account: current, authorization: null };
+      }
+      for (const [id, blocked] of rejected) {
         const checked = snapshot?.[`${tool}:${id}`];
-        if (failed.resets && Date.now() >= failed.resets && checked?.at > failed.resets && !checked.stale && !checked.error) rejected.delete(id);
+        if (blocked.resets && Date.now() >= blocked.resets && checked?.at > blocked.resets && !checked.stale && !checked.error) rejected.delete(id);
       }
       const accounts = (st?.accounts ?? []).filter(a => a.tool === tool && !a.pending);
       if (st && !accounts.some(a => a.id === "default")) accounts.unshift({ tool, id: "default" });
@@ -44,8 +51,8 @@ export async function accountGateway(provider, { initial, state, usage, token, s
       const auto = st && st.auto?.enabled !== false && st.auto?.resume !== false;
       if (failedAccount) {
         rejected.set(failedAccount.id, { resets: binding(tool, snapshot?.[`${tool}:${failedAccount.id}`], model).resets });
-        // A pick made during this request belongs to the next request if retries are off.
-        if (!auto) return { account: current, authorization: null };
+        // Remember a rejected retry without starting another one.
+        if (!auto || !canSwitch) return { account: current, authorization: null };
       }
       const usable = async account => {
         if (!account) return null;
@@ -58,7 +65,6 @@ export async function accountGateway(provider, { initial, state, usage, token, s
       const limit = binding(tool, quota, model);
       if (!canSwitch) return { account: current, authorization };
       const fresh = quota?.login === "in" && !quota.error && !quota.stale && quota.at && Date.now() - quota.at <= FRESH_MS;
-      const picked = st?.picked?.[tool];
       const manual = picked?.by === "user" && picked.id === st.active?.[tool];
       const requested = manual && picked.at !== lastPick ? accounts.find(a => a.id === picked.id) : null;
       let next = requested && requested.id !== current.id ? requested : null;
@@ -86,7 +92,7 @@ export async function accountGateway(provider, { initial, state, usage, token, s
         authorization = nextAuth;
         await switched(previous, next, picked?.at ?? null);
       }
-      if (!failedAccount || current.id !== failedAccount.id) return { account: current, authorization };
+      if (!failedAccount || current.id !== failedAccount.id) return { account: current, authorization, pick: lastPick };
       return { account: current, authorization: null };
     });
     selecting = operation.catch(() => {});
@@ -94,7 +100,9 @@ export async function accountGateway(provider, { initial, state, usage, token, s
   }
 
   const server = http.createServer(async (req, res) => {
-    if (req.headers[LOCAL_HEADER] !== secret) { sendError(res, 401, "Unknown gateway client"); return; }
+    const key = req.headers[LOCAL_HEADER];
+    const lead = key === secret;
+    if (!lead && !(acceptsPane && await acceptsPane(key))) { sendError(res, 401, "Unknown gateway client"); return; }
     const route = provider.route(req.url, req.method);
     if (!route) { sendError(res, 404, "Unknown gateway endpoint"); return; }
 
@@ -111,7 +119,7 @@ export async function accountGateway(provider, { initial, state, usage, token, s
       const body = req.method === "GET" ? undefined : Buffer.concat(chunks, size);
       let model;
       if (body) { try { model = JSON.parse(body)?.model; } catch {} }
-      const originalAuth = tool === "claude" && typeof req.headers.authorization === "string" && /^Bearer .+/i.test(req.headers.authorization) && !req.headers["x-api-key"] ? req.headers.authorization : null;
+      const originalAuth = lead && tool === "claude" && typeof req.headers.authorization === "string" && /^Bearer .+/i.test(req.headers.authorization) && !req.headers["x-api-key"] ? req.headers.authorization : null;
       const headers = cleanHeaders(req.headers, [LOCAL_HEADER, "host", "authorization", "x-api-key", "cookie", "accept-encoding", "content-length"]);
       const upstream = async authorization => {
         const outgoing = new Headers(headers);
@@ -126,13 +134,12 @@ export async function accountGateway(provider, { initial, state, usage, token, s
       // A confirmed plan-quota rejection precedes generation. Temporary throttling and
       // any failure after streaming starts go back to the CLI as received.
       if (canSwitch && response.status === 429 && await provider.quotaRejected(response)) {
-        const next = await select(model, originalAuth, { canSwitch, failedAccount: selected.account });
+        const next = await select(model, originalAuth, { canSwitch, failed: selected });
         if (next.authorization) {
           await response.body?.cancel();
           response = await upstream(next.authorization);
           if (response.status === 429 && await provider.quotaRejected(response)) {
-            const snapshot = await usage();
-            rejected.set(next.account.id, { resets: binding(tool, snapshot?.[`${tool}:${next.account.id}`], model).resets });
+            await select(model, originalAuth, { canSwitch: false, failed: next });
           }
         }
       }

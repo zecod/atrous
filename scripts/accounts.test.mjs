@@ -534,7 +534,7 @@ for (const tool of ["claude", "codex"]) test(`${tool} switches on the next reque
   }
 });
 
-test("Claude keeps explicit agent teams and custom providers off the gateway", { timeout: 15_000 }, async t => {
+test("Claude routes managed panes and in-process teams while respecting external teams and providers", { timeout: 20_000 }, async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-gateway-modes-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
   const accounts = path.join(root, "accounts"), home = path.join(root, "profile");
@@ -544,15 +544,26 @@ test("Claude keeps explicit agent teams and custom providers off the gateway", {
   const linked = ["default", "other"].map(id => ({ tool: "claude", id }));
   await fs.writeFile(path.join(accounts, "state.json"), JSON.stringify({ active: { claude: "default" }, accounts: linked }));
   const teams = { CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1" };
-  for (const [env, settings, expected] of [
+  for (const [env, settings, expected, args = [], shim = false] of [
     [teams, {}, false],
     [{}, { env: teams }, false],
     [{}, { env: { ANTHROPIC_BASE_URL: "https://example.org" } }, false],
     [{ CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0" }, {}, true],
+    [teams, { teammateMode: "in-process" }, true],
+    [teams, {}, true, ["--teammate-mode", "in-process"]],
+    [teams, {}, true, ["--teammate-mode=in-process"]],
+    [teams, {}, true, [], true],
+    [{}, { env: teams }, true, [], true],
+    [teams, { teammateMode: "tmux" }, false, [], true],
+    [teams, { env: { ANTHROPIC_API_KEY: "fixture" } }, false, [], true],
   ]) {
+    if (shim) {
+      await fs.mkdir(path.join(root, "bin"), { recursive: true });
+      await fs.writeFile(path.join(root, "bin", process.platform === "win32" ? "tmux.exe" : "tmux"), "");
+    }
     await fs.writeFile(path.join(home, "settings.json"), JSON.stringify(settings));
     const code = await supervise({
-      tool: "claude", args: [], accounts, interactive: true, control: async () => ({ code: 0 }),
+      tool: "claude", args, accounts, interactive: true, control: async () => ({ code: 0 }),
       env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, FIXTURE_MODE: "inspect", FIXTURE_TOOL: "claude",
         FIXTURE_ROOT: root, ATC_TERMINAL_ID: "fixture:1", CLAUDE_CONFIG_DIR: home, ...env },
       executor: { command: process.execPath, prefix: [fileURLToPath(new URL("./fixtures/account-agent.mjs", import.meta.url))] },
@@ -560,6 +571,7 @@ test("Claude keeps explicit agent teams and custom providers off the gateway", {
     assert.equal(code, 0);
     const rows = (await fs.readFile(path.join(root, "runs.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
     assert.equal(rows.at(-1).gateway, expected);
+    assert.equal(rows.at(-1).teamGateway, shim && expected);
   }
 });
 
@@ -667,6 +679,47 @@ test("Claude gateway authenticates loopback and retries only a confirmed quota r
   assert.equal(response.status, 200);
   assert.equal(await response.text(), "ok");
   assert.deepEqual(calls, ["Bearer paid-fixture", "Bearer paid-fixture", "Bearer free-fixture"]);
+});
+
+for (const attempt of [1, 2]) test(`a late Codex subagent quota error on attempt ${attempt} respects a manual pick`, { timeout: 10000 }, async t => {
+  const accounts = ["a", "b", "c"].map(id => ({ tool: "codex", id }));
+  const st = { accounts, active: { codex: "a" }, auto: { enabled: true, resume: true } };
+  const calls = [];
+  let release, started;
+  const pending = new Promise(resolve => { release = resolve; });
+  const waiting = new Promise(resolve => { started = resolve; });
+  const gateway = await codexGateway({
+    initial: accounts[0], state: async () => st, usage: async () => ({ "codex:a": entry(5), "codex:b": entry(10), "codex:c": entry(20) }),
+    token: async a => ({ account_id: a.id, access_token: "fixture-" + a.id }), switched: async () => {},
+    fetchUpstream: async (_, { headers }) => {
+      const id = headers.get("chatgpt-account-id");
+      assert.equal(headers.get("authorization"), "Bearer fixture-" + id);
+      calls.push(id);
+      if (calls.length <= attempt) {
+        if (calls.length === attempt) {
+          started();
+          await pending;
+        }
+        return Response.json({ error: { type: "usage_limit_reached" } }, { status: 429 });
+      }
+      return new Response(id);
+    },
+  });
+  t.after(() => gateway.close());
+  const base = JSON.parse(gateway.args.find(value => value.startsWith("model_providers.atrous.base_url=")).split("=")[1]);
+  const post = (worker = false) => fetch(base + "/responses", {
+    method: "POST", headers: { "x-atrous-gateway": gateway.env.ATROUS_GATEWAY_TOKEN, ...(worker ? { "x-openai-subagent": "collab_spawn" } : {}) },
+    body: JSON.stringify({ model: worker ? "gpt-5.4-mini" : "gpt-5.4" }),
+  });
+  const old = post(true);
+  await waiting;
+  st.active.codex = "b";
+  st.picked = { codex: { by: "user", id: "b", at: Date.now() } };
+  assert.equal(await (await post()).text(), "b");
+  release();
+  assert.equal((await old).status, 429);
+  assert.equal(await (await post(true)).text(), "b");
+  assert.deepEqual(calls, attempt === 1 ? ["a", "b", "b"] : ["a", "b", "b", "b"]);
 });
 
 test("Codex skips expired logins and respects custom providers", async t => {

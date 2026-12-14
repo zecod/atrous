@@ -30,8 +30,10 @@ check; on failure, check the connection and retry.
 Settings > Accounts controls the account for new Codex and Claude Code launches.
 Eligible interactive Codex and Claude Code 2.1.318+ launches with two linked accounts use a
 local gateway and can switch accounts on the next request with the conversation open.
-Claude uses saved-conversation handoff when agent teams are enabled. Selecting an
-account after a warning keeps it selected until a new threshold crossing or hard limit.
+Codex subagents, Claude in-process agents and Claude teammates in Atrous panes share
+the lead's gateway. A switch by any of them applies to the team's next requests.
+Streams already underway finish on their original account. Selecting an account
+after a warning keeps it selected until a new threshold crossing or hard limit.
 The Fedra sidebar checks usage every five minutes for accounts with valid access tokens.
 With automatic switching and "Switch accounts in running agents" enabled,
 interactive launches without a gateway can resume their exact saved conversation
@@ -51,8 +53,8 @@ own conversation.
 A Claude Code lead started there that spawns an agent team (agent teams enabled) gets
 each teammate as a pane of its tab, the lead left and teammates stacked right; the
 teammates' terminals carry `atrous.lead`, `atrous.teammate`, `atrous.color` and the lead's
-`atrous-account` (they run on the lead's account). A
-Claude Code waiting at its prompt shows idle while its teammates or background subagents work
+`atrous-account`. The account label follows live switches while the launch folder stays
+the same. Claude Code waiting at its prompt shows idle while its teammates or background subagents work
 (`atrous.own-turn=idle`; `atc` alone still reports it working, as Claude Code does); a lead
 rings once for its team, teammates only when they need the person. A teammate ends when its
 lead's Claude Code is gone. A `teammateMode` the person set keeps Claude Code's own behavior.

@@ -93,7 +93,7 @@ first frame or during GPU recovery it reports an error instead of a PNG.
 | `programs.json` | how programs show (name, icon, tile), on top of the built-in table | live |
 | `icons/` | the shipped program icons | written by Atrous (put your own elsewhere) |
 | `frame/` | the app's own screens (What's new, the command palette, feedback) | rewritten by Atrous on every start: don't edit, it won't stick |
-| `accounts/` | Fedra's account launchers (`claude`, `codex` `.ps1`/`.sh`, `launch`, `login`, `profile.mjs`, `handoff.mjs`, `account-gateway.mjs`, `claude-gateway.mjs`, `codex-gateway.mjs`, `tmux.mjs`); `state.json` and the account folders are the person's; `usage.json` is a credential-free quota snapshot | launchers rewritten by Atrous on start |
+| `accounts/` | Fedra's account launchers (`claude`, `codex` `.ps1`/`.sh`, `launch`, `login`, `profile.mjs`, `handoff.mjs`, `account-gateway.mjs`, `team-gateway.mjs`, `claude-gateway.mjs`, `codex-gateway.mjs`, `tmux.mjs`); `state.json` and the account folders are the person's; `usage.json` is a credential-free quota snapshot | launchers rewritten by Atrous on start |
 | `bin/` | `tmux` (Claude Code agent teams' teammates as panes, see Accounts) and `tmux.json` | written by Atrous on start |
 | `skills/<name>/` | agent skills Atrous ships (`atrous-agents`: talk to another agent by its Atrous ID: `SendMessage` to a Claude Code's `atrous.peer` name, else `atc send`/`wait`/`read`), for agents inside Atrous only: a Claude Code the account launchers start gets them as a plugin for that session (`--plugin-dir data/claude-plugin`, never `~/.claude/skills`); Codex, which can't take one per launch, through a link in `~/.codex/skills`, and each skill says it's for Atrous only (shared `<name>.link: false` turns one off for both). `atrous-browser` (driving the Browser panel) is retired: no agent gets it, its old links are removed, and agents test web pages with Playwright | rewritten by Atrous on start |
 | `view.json` | this screen's selected space/tab/pane, zoom, settled tabs, recent spaces and seen attention | written by Atrous |
@@ -208,8 +208,11 @@ The CLI retains its launch profile and manages its login renewal. Account select
 to model requests. The CLI's own login display and other services can still show the launch
 account. API keys, custom providers and noninteractive commands use their existing settings.
 
-The Atrous tmux helper works alongside the gateway. Enabling Claude agent teams in the
-environment or Claude settings uses the saved-conversation handoff below.
+Codex subagents, Claude in-process agents and Claude teammates in Atrous panes share
+their lead's gateway. A switch applies to the team's next requests across models,
+including requests from existing workers. Streams already underway finish on the
+original account. A worker's quota rejection can switch the whole team. Claude teams
+using an external tmux session keep their existing launch behavior.
 
 A manual account selection can take effect on the next request. If you select an account
 after a usage warning, that warning won't switch you back on the next check. A new
@@ -257,9 +260,9 @@ as a pane of the lead's tab: the lead on the left, teammates stacked on the righ
 (`tab.arrange` `left-and-stack`, when the tab holds only them). Teammate terminals carry
 `atrous.lead` (the lead's address), `atrous.teammate` (its name), `atrous.color` (Claude Code's
 color for it: red, blue, green, yellow, purple, orange, pink, cyan) and the lead's
-`atrous-account` (they run in the lead's account folder; Settings > Accounts counts them on that
-account; the launcher passes it to the lead as `ATROUS_ACCOUNT`); Fedra's pane header and
-sidebar show them in that color, under their lead. Claude Code counts such teammates (and
+`atrous-account`. Teammates keep the lead's launch folder while their account labels
+follow the gateway's current selection. Fedra's pane header and sidebar show them in
+that color, under their lead. Claude Code counts such teammates (and
 subagents in the background) as its own work, so it would report `working` while they run: the
 launcher labels it `atrous.own-turn=idle` once its own turn is over (its transcript), and Atrous
 shows it idle (docs/labels.md). A lead rings "finished" once its own turn ends with its whole team

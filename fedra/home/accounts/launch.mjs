@@ -10,6 +10,7 @@ import { randomUUID } from "node:crypto";
 import { binding, chooseAccount, claudeRecord, claudeQuotaRecord, codexRecord, quotaMessage, recovered, resumeArgs, UUID } from "./handoff.mjs";
 import { codexGateway, codexLogin, codexOverrides } from "./codex-gateway.mjs";
 import { claudeGateway, claudeOauth, freshClaudeToken } from "./claude-gateway.mjs";
+import { CLAUDE_OVERRIDES, teamGateway, withGateway } from "./team-gateway.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
@@ -18,10 +19,6 @@ const VAR = { claude: "CLAUDE_CONFIG_DIR", codex: "CODEX_HOME" };
 const title = account => String(account.name || account.email || account.id).replace(/[\x00-\x1f\x7f]/g, " ").slice(0, 120);
 const readJson = async file => { try { return JSON.parse(await fs.readFile(file, "utf8")); } catch { return null; } };
 const exists = async file => { try { await fs.access(file); return true; } catch { return false; } };
-const CLAUDE_OVERRIDES = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_BASE_URL",
-  "ANTHROPIC_CUSTOM_HEADERS", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK",
-  "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_ANTHROPIC_AWS",
-  "CLAUDE_CODE_USE_MANTLE"];
 const overridesClaudeAuth = settings => settings?.apiKeyHelper || settings?.forceLoginMethod === "console" ||
   CLAUDE_OVERRIDES.some(key => settings?.env?.[key]);
 const agentTeamsEnabled = env => /^(?:1|true|yes|on)$/i.test(env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS);
@@ -481,6 +478,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
       // look for its login under another Keychain entry, so it asks to log in again.
       // ATROUS_ACCOUNT: its agent team's panes (tmux.mjs) take the lead's account label.
       const childEnv = { ...env, ATROUS_ACCOUNT: `${tool}:${account.id}` };
+      delete childEnv.ATROUS_TEAM_RUN;
       if (account.id !== "default") childEnv[VAR[tool]] = home;
       const pinnedAuth = tool === "codex"
         ? env.OPENAI_API_KEY || env.CODEX_API_KEY || env.CODEX_ACCESS_TOKEN
@@ -497,7 +495,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         // Older clients launch unchanged rather than guessing at shell quoting/schema support.
         canMonitor = Boolean(match && (Number(match[1]) > 2 || Number(match[1]) === 2 && (Number(match[2]) > 1 || Number(match[2]) === 1 && Number(match[3]) >= 318)));
       }
-      let settings, agentTeams = agentTeamsEnabled(childEnv);
+      let settings, teammateMode, agentTeams = agentTeamsEnabled(childEnv);
       if (canMonitor && tool === "claude") {
         settings = await suppliedClaudeSettings(launchArgs);
         const files = [path.join(home, "settings.json"), path.join(home, "settings.local.json")];
@@ -509,9 +507,16 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         const sources = [settings, ...await Promise.all(files.map(readJson))];
         canMonitor = !sources.some(overridesClaudeAuth);
         agentTeams ||= sources.some(s => agentTeamsEnabled(s?.env));
+        if (agentTeams) {
+          const index = launchArgs.findIndex(a => /^--teammate-mode(?:=|$)/.test(a));
+          const flag = index < 0 ? null : launchArgs[index].split("=")[1] ?? launchArgs[index + 1];
+          const global = path.resolve(home) === path.resolve(os.homedir(), ".claude") ? os.homedir() : home;
+          teammateMode = flag || sources.find(s => s?.teammateMode)?.teammateMode || (await readJson(path.join(global, ".claude.json")))?.teammateMode;
+        }
       }
       if (canMonitor && tool === "codex" && await codexOverrides(home, launchCwd, args, env)) canMonitor = false;
-      let privateDir, inputArgs = launchArgs, reader;
+      let privateDir, inputArgs = launchArgs, reader, panes;
+      let routed = account.id;
       if (canMonitor) {
         const root = path.join(path.dirname(accounts), "data/account-runs");
         if (generation === 0) await pruneRuns(root).catch(() => {});
@@ -531,11 +536,13 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         }
       }
       // Not in launchArgs: a handoff resumes with the person's own options, and adds these again.
-      const team = tool === "claude" && interactive
+      const team = tool === "claude" && interactive && !teammateMode
         ? await teammatePanes({ args: inputArgs, env: childEnv, config: home, cwd: launchCwd, home: path.dirname(accounts) }) : null;
+      let runtime = team?.env ?? childEnv;
       const multiple = st?.accounts?.some(a => a.tool === tool && !a.pending && a.id !== account.id);
       if (canMonitor && multiple) {
         const switched = (from, to, previousPickAt) => {
+          routed = to.id;
           gatewayLabels = gatewayLabels.then(async () => {
             await label("atrous-account", `${tool}:${to.id}`);
             await label("atrous.account.handoff", JSON.stringify({ id: randomUUID(), phase: "routed", tool, from: from.id, to: to.id, name: title(to), previousPickAt }));
@@ -548,25 +555,23 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
             gateway = await codexGateway({ ...options, token });
             inputArgs = [...gateway.args, ...inputArgs];
           }
-        } else if (!agentTeams) {
+        } else if (!agentTeams || team || teammateMode === "in-process") {
           const oauth = async a => await valid(a) ? claudeOauth(a, homeFor(a)) : null;
           const login = await oauth(account);
           if (login?.refreshToken || freshClaudeToken(login)) {
-            gateway = await claudeGateway({ ...options, token: async a => freshClaudeToken(await oauth(a)) });
+            if (agentTeams && team) panes = await teamGateway(privateDir, terminal);
+            gateway = await claudeGateway({ ...options, acceptsPane: panes?.accepts, token: async a => freshClaudeToken(await oauth(a)) });
           }
         }
         if (gateway) {
-          // teammatePanes prepares a copy of the environment even for solo sessions.
-          const runtime = team?.env ?? childEnv;
-          Object.assign(runtime, gateway.env);
-          const noProxy = env.no_proxy || env.NO_PROXY;
-          runtime.NO_PROXY = runtime.no_proxy = noProxy === "*" ? "*" : [noProxy, "127.0.0.1"].filter(Boolean).join(",");
+          runtime = withGateway(runtime, gateway.env);
+          if (panes) runtime.ATROUS_TEAM_RUN = await panes.publish(gateway.env.ANTHROPIC_BASE_URL);
         }
       }
       // Atrous's skills, for this Claude Code only (never ~/.claude/skills).
       const plugin = tool === "claude" ? await claudePlugin({ home: path.dirname(accounts), env: childEnv }).catch(() => null) : null;
       const runArgs = plugin ? ["--plugin-dir", plugin, ...(team?.args ?? inputArgs)] : team?.args ?? inputArgs;
-      const running = start(exe, runArgs, team?.env ?? childEnv, launchCwd);
+      const running = start(exe, runArgs, runtime, launchCwd);
       lastRun = running;
       // Claude Code's own name for this session in its cross-session messaging (ListAgents,
       // SendMessage), from its live registry <config>/sessions/<pid>.json: the terminal's
@@ -588,6 +593,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
       };
       let quota = null, handoff = null, announced = false;
       while (!exited && !stopped) {
+        if (panes) await panes.syncLabels(routed, (pane, id) => core(["label", pane, `atrous-account=claude:${id}`])).catch(() => {});
         if (peerFile) {
           const name = (await readJson(peerFile))?.name;
           if (typeof name === "string" && name && name !== peer && !exited) { peer = name; await label("atrous.peer", name); }

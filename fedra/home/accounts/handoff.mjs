@@ -115,6 +115,11 @@ export function resumeArgs(tool, args, session, cwd, model) {
     }
     if (tool === "claude" && ["--resume", "-r", "--session-id"].includes(name)) { if (!inline && args[i + 1] && !args[i + 1].startsWith("-")) i++; continue; }
     if (["--last", "--all", "--continue", "-c"].includes(arg) && (tool === "claude" || arg !== "-c")) continue;
+    if (tool === "claude" && name === "--teammate-mode" && (inline ? arg === "--teammate-mode=in-process" : args[i + 1] === "in-process")) {
+      out.push(arg);
+      if (!inline) out.push(args[++i]);
+      continue;
+    }
     if (name === "--worktree" || tool === "claude" && name === "-w") { if (tool === "claude" && !inline && args[i + 1] && !args[i + 1].startsWith("-")) i++; continue; }
     if (tool === "codex" && ["--image", "-i"].includes(name)) { while (args[i + 1] && !args[i + 1].startsWith("-")) i++; continue; }
     if (tool === "claude" && CLAUDE_MANY.has(name)) {

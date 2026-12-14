@@ -9,6 +9,8 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { shellWords, teammateCommand, teammateEnv, respawnLine, tmuxArgs, tmux, replaceFile, leadOf, alive } from "../fedra/home/accounts/tmux.mjs";
 import { teammatePanes, withPath, claudeTurn, ownTurn } from "../fedra/home/accounts/launch.mjs";
+import { claudeGateway } from "../fedra/home/accounts/claude-gateway.mjs";
+import { joinTeam, teamGateway } from "../fedra/home/accounts/team-gateway.mjs";
 
 const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), "atrous-tmux-"));
 
@@ -190,6 +192,79 @@ test("a teammate runs on its lead's account and says so (atrous-account), like i
   tmux(["-L", "plain", "new-session", "-d", "-s", "cs", "-n", "w"], { atrous: other, env: { ATC_TERMINAL_ID: "t1" }, stateDir });
   assert.equal(other.labels.t2["atrous-account"], undefined);
   fs.rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("an existing Claude pane follows its lead across models and can move the whole team", async t => {
+  const home = scratch(), stateDir = path.join(home, "data/tmux"), dir = path.join(home, "data/account-runs/run-test");
+  fs.mkdirSync(dir, { recursive: true });
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const panes = await teamGateway(dir, "t1");
+  const accounts = ["first", "second"].map(id => ({ tool: "claude", id }));
+  const st = { accounts, active: { claude: "first" }, auto: { enabled: true, resume: true, threshold: 95 } };
+  const entry = pct => ({ login: "in", at: Date.now(), rows: [{ pct }] });
+  const usage = { "claude:first": entry(90), "claude:second": entry(5) };
+  const changes = [];
+  let quota = false;
+  const gateway = await claudeGateway({
+    initial: accounts[0], state: async () => st, usage: async () => usage, acceptsPane: panes.accepts,
+    token: async a => a.id, switched: (_, to) => changes.push(to.id),
+    fetchUpstream: async (_, { headers }) => {
+      assert.equal(headers.has("x-atrous-gateway"), false);
+      if (quota && headers.get("authorization") === "Bearer second") {
+        return new Response("quota", { status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected" } });
+      }
+      return new Response(headers.get("authorization"));
+    },
+  });
+  t.after(() => gateway.close());
+  const atrous = fakeAtrous();
+  const lead = { ...gateway.env, ATC_TERMINAL_ID: "t1", ATROUS_ACCOUNT: "claude:first",
+    ATROUS_TEAM_RUN: await panes.publish(gateway.env.ANTHROPIC_BASE_URL) };
+  const run = (args, env = {}) => tmux(["-L", "claude-swarm-42", ...args], { atrous, env, stateDir });
+  run(["has-session", "-t", "cs"], lead);
+  run(["new-session", "-d", "-s", "cs", "-n", "w"]);
+  const line = `env ANTHROPIC_CUSTOM_HEADERS='${lead.ANTHROPIC_CUSTOM_HEADERS}' ANTHROPIC_BASE_URL='' CLAUDE_CODE_OAUTH_TOKEN=forwarded-token claude --agent-name worker`;
+  assert.equal(run(["respawn-pane", "-k", "-t", "%t2", "--", line]).code, 0);
+  const raw = fs.readFileSync(path.join(stateDir, "run-t2.json"), "utf8");
+  assert.ok(!raw.includes(lead.ANTHROPIC_CUSTOM_HEADERS));
+  assert.ok(!raw.includes("forwarded-token"));
+  const job = JSON.parse(raw);
+  const base = { ATC_TERMINAL_ID: "t2", HTTPS_PROXY: "http://example.org", ANTHROPIC_API_KEY: "holder-key" };
+  await assert.rejects(joinTeam(home, { ...job, lead: "another" }, base));
+  const worker = await joinTeam(home, job, teammateEnv(job, job.cmd, base));
+  assert.notEqual(worker.env.ANTHROPIC_CUSTOM_HEADERS, lead.ANTHROPIC_CUSTOM_HEADERS);
+  assert.equal(worker.env.ANTHROPIC_API_KEY, undefined);
+  assert.equal(worker.env.NO_PROXY, "127.0.0.1");
+  const request = async (env, model) => {
+    const [name, value] = env.ANTHROPIC_CUSTOM_HEADERS.split(": ");
+    const headers = { [name]: value };
+    if (env === worker.env) headers.authorization = "Bearer unrelated-worker-login";
+    return fetch(env.ANTHROPIC_BASE_URL + "/v1/messages", { method: "POST", headers, body: JSON.stringify({ model }) });
+  };
+  const send = async env => (await request(env, env === lead ? "claude-opus" : "claude-sonnet")).text();
+  assert.equal(await send(worker.env), "Bearer first");
+  usage["claude:first"] = entry(96);
+  assert.equal(await send(lead), "Bearer second");
+  assert.equal(await send(worker.env), "Bearer second");
+  const label = (terminal, id) => atrous.label(terminal, { "atrous-account": "claude:" + id });
+  await panes.syncLabels(changes.at(-1), label);
+  assert.equal(atrous.labels.t2["atrous-account"], "claude:second");
+  usage["claude:first"] = entry(5);
+  quota = true;
+  assert.equal(await send(worker.env), "Bearer first");
+  assert.equal(await send(lead), "Bearer first");
+  assert.deepEqual(changes, ["second", "first"]);
+  await panes.syncLabels(changes.at(-1), label);
+  assert.equal(atrous.labels.t2["atrous-account"], "claude:first");
+  quota = false;
+  st.auto.enabled = false;
+  st.active.claude = "second";
+  st.picked = { claude: { by: "user", id: "second", at: Date.now() } };
+  assert.equal(await send(worker.env), "Bearer second");
+  assert.equal(await send(lead), "Bearer second");
+  await worker.leave();
+  assert.equal((await request(worker.env, "claude-sonnet")).status, 401);
+  assert.equal(await send(lead), "Bearer second");
 });
 
 test("commands Claude runs at once keep each other's changes", async () => {
