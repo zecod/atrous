@@ -13,7 +13,12 @@ sign_target() {
   codesign --verify --strict "$bin"
 }
 if [[ -z ${APPLE_CERTIFICATE_P12:-} && -z ${APPLE_CERTIFICATE_PASSWORD:-} ]]; then
-  sign_target --sign -
+  # A local build. An ad-hoc signature changes with every build, and macOS ties privacy grants
+  # (Documents, Desktop, Full Disk Access) to the signature, so each rebuild silently loses them:
+  # terminals in ~/Documents fail with "Operation not permitted". Sign with a stable identity from
+  # the login keychain when there is one. ATROUS_SIGN_IDENTITY picks one ("-": ad-hoc).
+  identity=${ATROUS_SIGN_IDENTITY:-$(bash "$root/scripts/mac-identity")}
+  sign_target --sign "${identity:--}"
   exit 0
 fi
 : "${APPLE_CERTIFICATE_P12:?missing certificate}"

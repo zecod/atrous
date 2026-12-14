@@ -191,6 +191,9 @@ struct Grid {
     painted_with: (u32, Size<Pixels>, Font, u16, u64, bool, bool),
 }
 
+/// Type-ahead kept for a terminal still attaching (a few seconds of fast typing, or one paste).
+const EARLY_INPUT_MAX: usize = 16 * 1024;
+
 pub struct TerminalView {
     pub address: String,
     pub title: String,
@@ -229,6 +232,8 @@ pub struct TerminalView {
     shown_in: Cell<u64>,
     /// When the person last typed or sent an active pointer event here.
     typed_at: Cell<Option<Instant>>,
+    /// Keys typed before the attach finished (a terminal that just opened): sent once attached.
+    early_input: RefCell<Vec<u8>>,
     /// Scrolled this gesture, in lines, toward the next whole one.
     scrolled: Point<f32>,
     /// Search UI and query belong to this terminal view, not the window. Each
@@ -449,6 +454,7 @@ impl TerminalView {
             pending_focus: false,
             shown_in: Cell::new(0),
             typed_at: Cell::new(None),
+            early_input: RefCell::new(Vec::new()),
             scrolled: point(0.0, 0.0),
             search_open: false,
             search_keys: false,
@@ -567,6 +573,10 @@ impl TerminalView {
         cx: &mut Context<Self>,
     ) -> Option<async_channel::Receiver<Stream>> {
         cx.notify();
+        if attached.is_err() {
+            // Nowhere to send what was typed while it tried.
+            self.early_input.borrow_mut().clear();
+        }
         match attached {
             Ok(attached) => {
                 self.lost = false;
@@ -590,6 +600,11 @@ impl TerminalView {
                 g.refresh_theme(&vt::theme(), cell, preference);
                 if std::mem::take(&mut self.pending_focus) {
                     g.core.focus(attached.channel, true);
+                }
+                // What was typed meanwhile goes now, at its size.
+                let early = std::mem::take(&mut *self.early_input.borrow_mut());
+                if !early.is_empty() {
+                    g.core.input(attached.channel, &early);
                 }
                 drop(g);
                 if let Some(t) = attached.terminal.get("title").and_then(|t| t.as_str()).filter(|t| !t.is_empty()) {
@@ -842,11 +857,19 @@ impl TerminalView {
     fn send(&self, bytes: &[u8]) {
         self.typed_at.set(Some(Instant::now()));
         let mut g = self.grid.borrow_mut();
-        if let Some(ch) = g.channel
-            && !bytes.is_empty()
-        {
+        if bytes.is_empty() {
+            return;
+        }
+        if let Some(ch) = g.channel {
             g.vt.scroll_to_bottom();
             g.core.input(ch, bytes);
+        } else if self.ended.is_none() && !self.lost {
+            // The attach is still in flight (the terminal just opened, an agent starting): keep
+            // what's typed, as a terminal's own type-ahead does, instead of dropping it. Bounded.
+            let mut early = self.early_input.borrow_mut();
+            if early.len() + bytes.len() <= EARLY_INPUT_MAX {
+                early.extend_from_slice(bytes);
+            }
         }
     }
 
@@ -4542,6 +4565,45 @@ mod tests {
         assert_eq!(selected_row(cx), vec![0], "the second press up is the older match");
         click(cx, "find-down");
         assert_eq!(selected_row(cx), vec![2]);
+    }
+
+    #[gpui::test]
+    fn keys_typed_while_attaching_are_kept_not_dropped(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+
+        struct Root(Entity<super::TerminalView>);
+        impl Render for Root {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div().size_full().child(self.0.clone())
+            }
+        }
+
+        cx.update(gpui_base::init);
+        let (root, cx) = cx.add_window_view(|_, cx| Root(cx.new(|cx| {
+            super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 6), cx)
+        })));
+        // The offline core fails the attach at once: a terminal that never attached keeps nothing.
+        cx.run_until_parked();
+        root.read_with(cx, |root, cx| {
+            let terminal = root.0.read(cx);
+            terminal.send(b"x");
+            assert!(terminal.early_input.borrow().is_empty(), "type-ahead kept for a terminal that is gone");
+        });
+        cx.update(|_, app| {
+            root.update(app, |root, app| {
+                root.0.update(app, |terminal, cx| {
+                    // While an attach is in flight (no channel yet, not ended or lost), typing is kept, in order.
+                    terminal.lost = false;
+                    terminal.ended = None;
+                    terminal.send(b"hel");
+                    terminal.send(b"lo");
+                    assert_eq!(terminal.early_input.borrow().as_slice(), b"hello");
+                    // An attach that fails leaves nothing to send later.
+                    assert!(terminal.attached(Err(anyhow::anyhow!("no core")), (40, 6), false, cx).is_none());
+                    assert!(terminal.early_input.borrow().is_empty(), "type-ahead kept after a failed attach");
+                });
+            });
+        });
     }
 
     #[gpui::test]

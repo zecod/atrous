@@ -1,0 +1,8 @@
+#!/bin/bash
+# Prints a stable code-signing identity from the login keychain for local macOS builds (its SHA-1),
+# or "-" (ad-hoc) when there is none: Developer ID Application first, then Apple Development.
+for kind in "Developer ID Application" "Apple Development"; do
+  id=$(security find-identity -v -p codesigning 2>/dev/null | awk -v k="\"$kind:" 'index($0, k) { print $2; exit }')
+  [[ -n $id ]] && { echo "$id"; exit 0; }
+done
+echo -

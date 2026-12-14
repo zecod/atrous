@@ -8,14 +8,20 @@
 // Clones run in a background atrous-core terminal (`atc run --bg`), so a big repo
 // isn't cut off by exec's 30 s limit; the dialog shows git's last line and
 // stops the clone if it is closed or "Stop" is pressed.
+// A folder browsed to or typed is looked inside first (scan.js): when it holds projects of its
+// own (pocketnote/ with backend/, web/, ios/), the dialog lists them, ticked, and adds each as a
+// space too; the sidebar nests them under the folder's space (my-spaces/nest.js).
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
 import { run, props, closeOverlay, openOverlay, theme, core, exec, home, pickFolder, spaces, panes, shared, setShared, window, nextCommand, layout } from "atrous";
+import { scanCommand, parseScan, offered, kindOf } from "./scan.js";
 
 const I = (name) => `mods/add-project/${name}.svg`;
 // Shared: host ("" = this computer) -> the folder the last project went in.
 const PARENTS = "add-project.parents";
+// Shared with my-spaces: host ("" = this computer) -> folders whose projects are grouped under them.
+const GROUPS = "spaces.groups";
 
 const repoName = (url) => url.trim().replace(/[\\/]+$/, "").replace(/\.git$/i, "").split(/[\\/:]/).pop() ?? "";
 const badName = (name) => !name || name === "." || name === ".." || /[<>:"/\\|?*\u0000-\u001f]/.test(name);
@@ -78,6 +84,7 @@ export default class AddProject extends View {
     this.error = null;
     this.busy = null; // what is happening now (git's last line while cloning)
     this.job = null; // { address, dest, parent } of a running clone
+    this.found = null; // { folder, name, space, subs: [{ name, path, kind, on, open }] }: projects inside a folder
     this.git = true;
     this.vals = { url: "", loc: "", name: "", path: "" };
     this.focusedInput = null;
@@ -104,11 +111,13 @@ export default class AddProject extends View {
       cx.notify();
     });
     cx.timer.every(700, (cx) => this.poll(cx));
-    // keys.json / `atrous do`: add-project.home | add-project.clone | add-project.create
+    // keys.json / `atrous do`: add-project.home | add-project.clone | add-project.create;
+    // add-project.inspect:<folder> (what Browse does with the folder picked, without the picker).
     cx.spawn(async (cx) => {
       for (;;) {
-        const c = await nextCommand();
+        const c = String(await nextCommand());
         if (["home", "clone", "create"].includes(c) && !this.busy) this.go(c, cx);
+        else if (c.startsWith("inspect:") && !this.busy) this.inspect(c.slice(8), cx);
       }
     });
   }
@@ -197,13 +206,18 @@ export default class AddProject extends View {
     return (await exec("test", ["-e", path], { on: this.host })).code === 0;
   }
 
-  // Opens the folder as a space, or selects the space already showing it.
-  open(folder) {
+  // The space already showing a folder on this host, if any.
+  spaceFor(folder) {
     const win = this.win;
     const ps = panes();
     const shows = (s) => same(s.folder, folder, win)
       || (s.tabs ?? []).some((t) => ps.some((p) => p.tab === t.id && same(p.cwd, folder, win)));
-    const found = spaces().find((s) => (s.machine ?? null) === this.host && shows(s));
+    return spaces().find((s) => (s.machine ?? null) === this.host && shows(s)) ?? null;
+  }
+
+  // Opens the folder as a space, or selects the space already showing it.
+  open(folder) {
+    const found = this.spaceFor(folder);
     this.closed = true;
     closeOverlay(props().overlay);
     if (found) run("space.select", { id: found.id });
@@ -216,8 +230,59 @@ export default class AddProject extends View {
       const folder = await pickFolder({ prompt: "Add project" });
       if (!folder) return;
       this.remember(parentOf(folder));
-      this.open(folder);
+      this.inspect(folder, cx);
     });
+  }
+
+  // Looks inside a folder before opening it: projects of its own are offered (the "projects"
+  // view); none, or none not already a space, opens it as before. A look that fails opens it too.
+  inspect(folder, cx) {
+    this.busy = "Looking inside…";
+    this.error = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      let subs = [];
+      try {
+        const { cmd, args } = scanCommand(folder, this.win);
+        const r = await exec(cmd, args, this.win ? {} : { on: this.host });
+        if (r.code === 0) subs = offered(parseScan(r.stdout));
+      } catch {}
+      if (this.closed) return;
+      this.busy = null;
+      const rows = subs.map((s) => {
+        const path = join(folder, s.name, this.win);
+        const open = Boolean(this.spaceFor(path));
+        return { name: s.name, path, kind: kindOf(s.markers), on: true, open };
+      });
+      if (!rows.length || (rows.every((r) => r.open) && this.spaceFor(folder))) return this.open(folder);
+      this.found = { folder, name: folder.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || folder, space: this.spaceFor(folder), subs: rows };
+      this.view = "projects";
+      this.handle.focus();
+      cx.notify();
+    });
+  }
+
+  // The folder's space and a space per ticked project (each on its start screen); the folder's
+  // last, so it's the one selected. Projects already shown as spaces stay as they are.
+  addFound(withProjects) {
+    const f = this.found;
+    if (!f) return;
+    this.closed = true;
+    closeOverlay(props().overlay);
+    if (withProjects) {
+      for (const s of f.subs) if (s.on && !s.open) openProject(s.path, this.host);
+      // Remembered as a group (my-spaces): the folder and its projects stay in the list, under it, even
+      // after their spaces close. Older builds kept a plain list of group folders per host.
+      const m = this.host ?? "";
+      const all = { ...(shared(GROUPS) ?? {}) };
+      const g = Array.isArray(all[m]) ? Object.fromEntries(all[m].map((x) => [x, []])) : { ...(all[m] ?? {}) };
+      const list = [...(g[f.folder] ?? [])];
+      for (const s of f.subs) if ((s.on || s.open) && !list.includes(s.path)) list.push(s.path);
+      setShared(GROUPS, { ...all, [m]: { ...g, [f.folder]: list } });
+    }
+    const parent = this.spaceFor(f.folder);
+    if (parent) run("space.select", { id: parent.id });
+    else openProject(f.folder, this.host);
   }
 
   pickLocation(cx) {
@@ -348,7 +413,8 @@ export default class AddProject extends View {
     cx.spawn(async (cx) => {
       try {
         if (!(await this.exists(path))) throw new Error(`There's no ${path} on ${this.host}.`);
-        this.open(path);
+        this.busy = null;
+        this.inspect(path, cx);
       } catch (e) {
         this.busy = null;
         this.error = String(e?.message ?? e);
@@ -370,6 +436,7 @@ export default class AddProject extends View {
   }
 
   key(e, cx) {
+    if (this.view === "projects" && e.key === "enter") { cx.stop_propagation(); return this.addFound(true); }
     if (e.key !== "escape") return;
     cx.stop_propagation();
     if (this.view !== "home" && !this.busy) this.go("home", cx);
@@ -394,7 +461,7 @@ export default class AddProject extends View {
   }
 
   header(t) {
-    const titles = { home: "Add a project", clone: "Clone from URL", create: "Create new project", path: `Open a folder on ${this.host}` };
+    const titles = { home: "Add a project", clone: "Clone from URL", create: "Create new project", path: `Open a folder on ${this.host}`, projects: `Projects in ${this.found?.name ?? "this folder"}` };
     return h_flex().items_center().gap(6).pb(16)
       .when(this.view !== "home", (el) => el.child(this.iconButton("ap-back", "chevron-left", t, (_e, cx) => { if (!this.busy) this.go("home", cx); })))
       .child(div().flex_1().text_size(17).font_bold().child(titles[this.view]))
@@ -444,7 +511,8 @@ export default class AddProject extends View {
       .child(this.card(t, [browse]))
       .child(div().pt(20).pb(8).text_size(11).font_semibold().text_color(t.dim).child("OTHER WAYS TO ADD"))
       .child(this.card(t, others))
-      .when(Boolean(this.error), (el) => el.child(div().pt(10).text_size(12).text_color(t.blocked).child(this.error)));
+      .when(Boolean(this.error), (el) => el.child(div().pt(10).text_size(12).text_color(t.blocked).child(this.error)))
+      .when(Boolean(this.busy), (el) => el.child(div().pt(10).child(this.status(t))));
   }
 
   field(label, key, t, extra) {
@@ -482,6 +550,44 @@ export default class AddProject extends View {
       .child(dest ? `${this.view === "clone" ? "Clones into" : "Creates"} ${dest}` : "");
   }
 
+  // A tick box drawn like the create form's.
+  tick(on, enabled, t) {
+    return h_flex().size(16).flex_none().items_center().justify_center().rounded(4).border_1()
+      .border_color(on ? t.accent : t.input).bg(on ? t.accent : t.background)
+      .when(!enabled, (el) => el.opacity(0.5))
+      .when(on, (el) => el.child(svg(I("check")).size(12).text_color(t.accent_foreground)));
+  }
+
+  // What a folder holds: its own space (where agents see every project), then each project
+  // found inside it, ticked; ones already shown as spaces are listed, not added twice.
+  projects(t) {
+    const f = this.found;
+    const adding = f.subs.filter((s) => s.on && !s.open).length;
+    const fresh = f.subs.filter((s) => !s.open);
+    const allOn = fresh.every((s) => s.on);
+    const head = h_flex().px(16).py(12).gap(14).items_center()
+      .child(svg(I("folder-open")).size(18).flex_none().text_color(t.foreground))
+      .child(v_flex().flex_1().min_w(0).gap(2)
+        .child(div().text_size(13.5).font_semibold().truncate().child(f.name))
+        .child(div().text_size(12).text_color(t.dim).truncate().child(f.space ? "Already a space: agents there see every project" : "Its own space too: agents there see every project")));
+    const rows = f.subs.map((s, n) => h_flex().id(`ap-sub-${n}`).pl(28).pr(16).py(9).gap(12).items_center().border_t(1).border_color(t.border)
+      .when(!s.open, (el) => el.cursor_pointer().hover((st) => st.bg(t.hover)).on_click((_e, cx) => { s.on = !s.on; cx.notify(); }))
+      .child(this.tick(s.on || s.open, !s.open, t))
+      .child(div().flex_1().min_w(0).truncate().text_size(13).text_color(t.foreground).child(s.name))
+      .child(div().flex_none().text_size(11.5).text_color(t.dim).child(s.open ? "already a space" : s.kind)));
+    return v_flex()
+      .child(div().pb(12).text_size(12.5).text_color(t.muted).line_height("18px")
+        .child(`Found ${f.subs.length} project${f.subs.length === 1 ? "" : "s"} inside. Each one ticked becomes its own space, listed under ${f.name}.`))
+      .child(this.card(t, [head, ...rows]))
+      .when(fresh.length > 1, (el) => el.child(h_flex().pt(8).child(div().id("ap-sub-all").text_size(12).text_color(t.muted).cursor_pointer()
+        .hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => { for (const s of fresh) s.on = !allOn; cx.notify(); })
+        .child(allOn ? "Untick all" : "Tick all"))))
+      .child(h_flex().pt(16).gap(8).justify_end()
+        .child(this.button("ap-only", `Only ${f.name}`, false, true, () => this.addFound(false), t))
+        .child(this.button("ap-all", adding ? `Add ${f.name} + ${adding}` : `Add ${f.name}`, true, true, () => this.addFound(true), t)));
+  }
+
   form(t) {
     const v = this.view;
     const loc = this.local ? "Location" : `Location on ${this.host}`;
@@ -506,6 +612,6 @@ export default class AddProject extends View {
     return v_flex().id("add-project").track_focus(this.handle).on_key_down((e, cx) => this.key(e, cx))
       .w_full().min_h(0).px(20).pt(16).pb(20).bg(t.popover).text_color(t.foreground).text_size(13)
       .child(this.header(t))
-      .child(this.view === "home" ? this.home(t) : this.form(t));
+      .child(this.view === "home" ? this.home(t) : this.view === "projects" && this.found ? this.projects(t) : this.form(t));
   }
 }

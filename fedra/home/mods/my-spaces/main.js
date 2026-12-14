@@ -16,14 +16,32 @@
 // when git, machines or tok/s actually changed; the needs-you pulse runs only while the
 // window is in front (a `loop` rebuilds the whole list ~30x/s).
 //
-// Workspace spaces: worktrees under their checkout,
+// Workspace spaces: worktrees under their checkout, projects inside a space's folder
+// (pocketnote/backend under pocketnote) under that space, both by nest.js;
 // grouped by machine when more than one is known. After a space's name, the repo
 // its first terminal is in now, only where unusual: branch, ahead/behind. Agent state lives in the agents list, not here. Click to
 // switch, right-click for its menu, drag to reorder.
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { spaces, machines, panes, agents, terminals, setAgentOrder, run, openOverlay, exec, core, theme, shared, setShared, watchFolder, window, layout, knownAgents, nextCommand } from "atrous";
+import { spaces, machines, panes, agents, terminals, setAgentOrder, run, openOverlay, exec, core, theme, shared, setShared, watchFolder, window, layout, knownAgents, nextCommand, home } from "atrous";
+import { nest, flatten, spaceIds } from "./nest.js"; // worktrees and projects inside a folder, under their space
+
+// Shared: machine ("" = this computer) -> { group folder: [its projects' folders] } (add-project records
+// the ones added together; a space holding projects, and those projects, are remembered here too). A
+// group's folder or project whose space closed (its last tab went, an exiting agent's) stays in the
+// list as a stand-in row: click it to open it again. (Older builds kept a plain list of group folders.)
+const GROUPS = "spaces.groups";
+const groupMap = () => Object.fromEntries(Object.entries(shared(GROUPS) ?? {}).map(([m, g]) =>
+  [m, Array.isArray(g) ? Object.fromEntries(g.map((f) => [f, []])) : { ...(g ?? {}) }]));
+const groupList = () => Object.entries(groupMap()).flatMap(([m, g]) => Object.entries(g).map(([folder, projects]) => ({ folder, machine: m || null, projects })));
+
+// The side panel as it is now (as add-project's), for the start screen to put back after a pick.
+function panelNow() {
+  const panel = find(layout(), "panel");
+  if (!panel) return undefined;
+  return panel.hidden ? null : find(panel, "panel-body")?.active ?? null;
+}
 import { smartPress, smartMove, smartRelease } from "./smart-split.js"; // smart split: drag an agent onto the shown tab
 import { lastTurnSpeed, peekSpeed, speedNeedsRefresh, formatSpeed, claudeSession } from "./speed.js"; // tokens/s of each finished turn
 import * as SA from "./subagents.js"; // Claude Code subagents: mini rows under their agent
@@ -89,7 +107,6 @@ function place(s, ps) {
   const tabs = new Set((s.tabs ?? []).map((c) => c.id));
   return ps.find((p) => tabs.has(p.tab) && p.cwd)?.cwd || s.folder;
 }
-const rowHeight = ({ tree }) => (tree ? 28 : 30);
 const where = (s, ps) => JSON.stringify([s.machine ?? null, place(s, ps)]);
 const base = (path) => path.replace(/\/+$/, "").split("/").pop();
 // Changes made outside Atrous (an editor's save, a commit in another app): looked
@@ -476,41 +493,89 @@ export default class Spaces extends View {
     openOverlay({ mod: "my-menu", kind: "popup", width: 200, height: 260, props: { tab: "space", target: { id: w.id } } });
   }
 
-  // Spaces in order, each worktree space moved under its main checkout's.
+  // The spaces as a tree (nest.js): each worktree under its main checkout's space, each
+  // project under the space whose folder holds it. sp, ps: spaces() and panes(), read once by the caller.
   ordered(sp, ps) {
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null })).filter((r) => this.shown.has(r.w.id));
-    const mains = new Set(list.filter((r) => r.g && !r.g.linked).map((r) => r.g.repo));
-    const nested = (r) => r.g?.linked && mains.has(r.g.repo);
-    const out = [];
-    const placed = new Set(); // repos whose worktrees are listed (under the first of its spaces)
-    for (const r of list) {
-      if (nested(r)) continue;
-      out.push({ ...r, tree: null });
-      if (!r.g || r.g.linked || placed.has(r.g.repo)) continue;
-      placed.add(r.g.repo);
-      const kids = list.filter((k) => nested(k) && k.g.repo === r.g.repo);
-      kids.forEach((k, n) => out.push({ ...k, tree: n === kids.length - 1 ? "└─" : "├─" }));
+    return nest(list, { home: home(), win: window()?.platform === "windows", groups: groupList() });
+  }
+
+  // Remembers every top space that holds projects as a group, with those projects (so closing any of
+  // them keeps the group's shape).
+  rememberGroups(roots) {
+    const all = groupMap();
+    const before = JSON.stringify(all);
+    for (const n of roots) {
+      const projects = n.kids.filter((k) => !k.wt && !k.r.virtual).map((k) => k.r.w.folder);
+      if (!projects.length) continue;
+      const m = n.r.w.machine ?? "";
+      const g = (all[m] ??= {});
+      const list = (g[n.r.w.folder] ??= []);
+      for (const f of projects) if (!list.includes(f)) list.push(f);
     }
-    return out;
+    if (JSON.stringify(all) !== before) setShared(GROUPS, all);
+  }
+
+  findNode(nodes, id) {
+    for (const n of nodes) {
+      if (n.r.w.id === id) return n;
+      const k = this.findNode(n.kids, id);
+      if (k) return k;
+    }
+    return null;
+  }
+
+  // A remembered folder as a space again, on its start screen (as the add-project dialog opens one).
+  openGroup(w) {
+    const existing = spaces().map((s) => s.id);
+    const panel = panelNow();
+    run("space.new", { folder: w.folder, machine: w.machine ?? "" });
+    const fresh = `${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    run("tab.new", { name: "Start", mod: "start", props: { folder: w.folder, machine: w.machine ?? null, fresh, existing, panel } });
+  }
+
+  // Forgets a stand-in: a group's folder (the group: its open projects go back to the top of the list,
+  // closed ones leave it) or one closed project of a group.
+  forgetGroup(w) {
+    const all = groupMap();
+    const g = all[w.machine ?? ""] ?? {};
+    if (w.folder in g) delete g[w.folder];
+    else for (const f of Object.keys(g)) g[f] = g[f].filter((p) => p !== w.folder);
+    setShared(GROUPS, all);
+  }
+
+  // A group whose space is closed: its folder, dimmed. Click: open it again; right-click: ungroup.
+  groupRow(n, t, branch, depth) {
+    const w = n.r.w;
+    const folded = this.agentsFolded.has(w.id);
+    const projects = n.kids.filter((k) => !k.wt).length;
+    return v_flex().relative().id(`space-${w.id}`).px(8).h(depth > 0 ? 28 : 30).flex_none().justify_center().rounded(8)
+      .hover((s) => s.bg(t.hover)).cursor_pointer()
+      .tooltip(projects ? `${w.name} isn't open. Click: open it (its agents see every project) \u00b7 Right-click: stop grouping`
+        : `${w.name} isn't open. Click: open it \u00b7 Right-click: remove it from the list`)
+      .on_click(() => this.openGroup(w))
+      .on_mouse_down("right", (_e, cx) => { this.forgetGroup(w); cx.notify(); })
+      .when(Boolean(branch), (el) => el.children(this.connectors(branch.lines, this.iconX(false), branch.first, t, depth > 0 ? 28 : 30)))
+      .child(h_flex().gap(9).items_center().when(depth > 0, (el) => el.pl(24 * depth))
+        .child(h_flex().id(`fold-${w.id}`).size(18).flex_none().items_center().justify_center().rounded(4)
+          .cursor_pointer().hover((s) => s.bg(t.hover))
+          .tooltip(folded ? "Show what's inside" : "Hide what's inside")
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_click((_e, cx) => { cx.stop_propagation(); this.toggleAgents(w.id, cx); })
+          .child(svg(`mods/my-spaces/${folded || !n.kids.length ? "folder" : "folder-open"}.svg`).size(16).text_color(t.dim)))
+        .child(div().flex_shrink(0).max_w(150).truncate().text_color(t.muted).child(w.name))
+        .child(h_flex().flex_1().min_w(0).justify_end().text_size(11.5).text_color(t.dim).child(projects ? `${projects} project${projects === 1 ? "" : "s"}` : "closed")));
   }
 
   // The rows, under a header per machine once one isn't this computer.
   grouped(t, collapsed, sp, ps) {
-    const rows = this.ordered(sp, ps);
-    // Each space with its worktrees (the rows right after it marked `tree`) as one tree.
-    const drawAll = (list) => {
-      if (collapsed) return list.flatMap((r) => this.compact(r, t));
-      const out = [];
-      for (let k = 0; k < list.length; k++) {
-        if (list[k].tree && k > 0) continue; // drawn under its repo's space
-        const kids = [];
-        for (let j = k + 1; j < list.length && list[j].tree; j++) kids.push(list[j]);
-        out.push(...this.spaceTree(list[k], kids, t));
-      }
-      return out;
-    };
+    const roots = this.ordered(sp, ps);
+    this.rememberGroups(roots);
+    const rows = flatten(roots).filter((r) => !r.virtual);
+    // Each top space with everything under it as one tree; the rail lists them in that order.
+    const drawAll = (nodes) => (collapsed ? flatten(nodes).flatMap((r) => this.compact(r, t)) : nodes.flatMap((n) => this.nodeRows(n, t)));
     const remote = [...new Set([...rows.map(r => r.w.machine).filter(Boolean), ...this.machines.map(m => m.name), ...Object.keys(this.reconnecting)])].sort();
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
@@ -518,10 +583,10 @@ export default class Spaces extends View {
         || sp.some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
     const loadingRow = m => div().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(8).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
-    if (!remote.length) return loading(null) && !rows.length ? [loadingRow(null)] : drawAll(rows);
+    if (!remote.length) return loading(null) && !rows.length ? [loadingRow(null)] : drawAll(roots);
     const machineNames = [null, ...remote];
     return machineNames.flatMap((m) => {
-      const mine = rows.filter((r) => (r.w.machine ?? null) === m);
+      const mine = roots.filter((n) => (n.r.w.machine ?? null) === m);
       const repair = this.reconnecting[m];
       const machine = this.machines.find(k => k.name === m) ?? repair?.machine;
       const connected = !m || machine?.state === "connected";
@@ -894,19 +959,22 @@ export default class Spaces extends View {
       .child(body);
   }
 
-  // A space and what hangs under it, one tree: its agents, then its worktrees (branch
-  // icon, "worktree" tag), each worktree with its own agents a level deeper.
-  // Folding the space (its folder icon, or clicking it while shown) hides all of it.
-  spaceTree(r, kids, t) {
-    const out = [this.row({ ...r, kids: kids.length }, t)];
-    if (this.agentsFolded.has(r.w.id)) return out;
-    out.push(...this.agentRows(r, t, [], kids.length > 0));
-    const hasAgents = this.agentList.some((a) => a.space === r.w.id);
-    kids.forEach((k, n) => {
-      const last = n === kids.length - 1;
-      out.push(this.row({ ...k, branch: { lines: [last ? "└" : "├"], first: n === 0 && !hasAgents } }, t));
-      if (!this.agentsFolded.has(k.w.id)) out.push(...this.agentRows(k, t, [last ? "" : "│"], false));
-    });
+  // A space and what hangs under it, one tree: its agents, then its worktrees (branch icon,
+  // "worktree" tag) and the projects inside its folder (folder icon), each with its own agents
+  // and what hangs under it a level deeper. Folding a space (its folder icon, or clicking it
+  // while shown) hides all of it.
+  // lead: the tree lines of the levels above (null: a top space); first: drawn right under its parent's row.
+  nodeRows(n, t, lead = null, last = true, first = false) {
+    const child = lead !== null;
+    const under = child ? [...lead, last ? "" : "\u2502"] : [];
+    const branch = child ? { lines: [...lead, last ? "\u2514" : "\u251c"], first } : null;
+    const projects = n.kids.filter((k) => !k.wt).length;
+    const out = [n.r.virtual ? this.groupRow(n, t, branch, under.length)
+      : this.row({ ...n.r, tree: n.wt, depth: under.length, kids: n.kids.length, projects, branch, ids: spaceIds(n) }, t)];
+    if (this.agentsFolded.has(n.r.w.id)) return out;
+    const agentRows = n.r.virtual ? [] : this.agentRows(n.r, t, under, n.kids.length > 0);
+    out.push(...agentRows);
+    n.kids.forEach((k, j) => out.push(...this.nodeRows(k, t, under, j === n.kids.length - 1, j === 0 && !agentRows.length)));
     return out;
   }
 
@@ -1011,17 +1079,21 @@ export default class Spaces extends View {
     });
   }
 
-  row({ w, i, g, tree, kids = 0, branch = null }, t) {
+  // depth: levels under a top space; projects: spaces in its folder; ids: its space and all under it
+  // (a folded space sums their agents).
+  row({ w, i, g, tree, kids = 0, projects = 0, branch = null, depth = 0, ids = null }, t) {
     const on = w.active;
     const mine = this.agentList.filter((a) => a.space === w.id);
     const hasKids = mine.length > 0 || kids > 0;
     const folded = this.agentsFolded.has(w.id) && hasKids;
-    const top = mine.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
+    const all = ids ? this.agentList.filter((a) => ids.has(a.space)) : mine;
+    const top = all.reduce((m, a) => ((RANK[a.status] ?? 0) > (RANK[m] ?? 0) ? a.status : m), null);
+    const h = tree || depth > 0 ? 28 : 30;
     return v_flex()
       .relative()
       .id(`space-${w.id}`)
       .px(8)
-      .h(rowHeight({ tree }))
+      .h(h)
       .flex_none()
       .justify_center()
       .rounded(8)
@@ -1057,13 +1129,15 @@ export default class Spaces extends View {
         cx.notify();
       })
       .on_mouse_down("right", () => this.menu(w))
-      // A worktree under its repo: tree lines from the repo's folder icon to this branch icon.
-      .when(Boolean(branch), (el) => el.children(this.connectors(branch.lines, this.iconX(false), branch.first, t, rowHeight({ tree }))))
+      // Under its space: tree lines from the space's folder icon to this one's icon.
+      .when(Boolean(branch), (el) => el.children(this.connectors(branch.lines, this.iconX(false), branch.first, t, h)))
       .child(
         h_flex()
           .gap(tree ? 7 : 9) // a worktree's name starts where agent titles do
           .items_center()
-          .when(Boolean(tree), el => el.pl(branch ? 26 : 22).child(h_flex().id(`fold-${w.id}`).size(14).flex_none().items_center().justify_center().rounded(4)
+          // Each level 24 px in, so the icon sits where the level's agent icons do.
+          .when(!tree && depth > 0, el => el.pl(24 * depth))
+          .when(Boolean(tree), el => el.pl(branch ? 24 * depth + 2 : 22).child(h_flex().id(`fold-${w.id}`).size(14).flex_none().items_center().justify_center().rounded(4)
             .when(mine.length > 0, el => el.cursor_pointer().hover(s => s.bg(t.hover))
               .tooltip(folded ? "Show agents" : "Hide agents")
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
@@ -1075,18 +1149,26 @@ export default class Spaces extends View {
               .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
               .on_click((_e, cx) => { cx.stop_propagation(); this.toggleAgents(w.id, cx); }))
             .child(svg(`mods/my-spaces/${hasKids && !folded ? "folder-open" : "folder"}.svg`).size(16).text_color(on ? t.foreground : t.muted))))
-          .child(div().flex_shrink(0).max_w(tree ? 110 : 150).truncate().text_color(t.foreground).child(w.name))
+          .child(div().flex_shrink(0).max_w(tree ? 110 : depth > 0 ? Math.max(90, 150 - 24 * depth) : 150).truncate().text_color(t.foreground).child(w.name))
           .when(Boolean(tree), el => el.child(div().flex_none().px(5).h(16).flex().items_center().rounded(4).border_1().border_color(t.border)
             .text_size(10).text_color(t.dim).child("worktree")))
-          .child(g ? this.gitTail(g, tree, w.name, t) : div().flex_1())
+          .child(g ? this.gitTail(g, tree, w.name, t)
+            : projects ? h_flex().flex_1().min_w(0).justify_end().text_size(11.5).text_color(t.dim).child(`${projects} project${projects === 1 ? "" : "s"}`)
+              : div().flex_1())
           .when(folded, el => el.child(h_flex().flex_none().gap(5).items_center().text_size(11).text_color(t.dim)
-            .child(String(mine.length)).child(this.statusMark(t, top, `fold-${w.id}`)))),
+            .child(String(all.length)).child(this.statusMark(t, top, `fold-${w.id}`)))),
       );
   }
 
   // The narrow rail: the space's folder, then a small tile per agent, its logo on a
   // tile tinted by its state (working breathes, needs-you pulses, done, idle dimmed).
-  compact({ w, tree }, t) {
+  compact({ w, tree, virtual }, t) {
+    if (virtual) {
+      return [h_flex().id(`space-${w.id}`).h(28).flex_none().justify_center().items_center().rounded(6)
+        .hover((s) => s.bg(t.hover)).tooltip(`${w.name} (not open): click to open`)
+        .on_click(() => this.openGroup(w))
+        .child(svg("mods/my-spaces/folder.svg").size(15).text_color(t.dim))];
+    }
     const mine = this.agentList.filter((a) => a.space === w.id);
     const head = h_flex()
       .id(`space-${w.id}`)
@@ -1178,9 +1260,9 @@ export default class Spaces extends View {
         }
       }
     }
-    // agent.next / agent.prev follow the order the tree shows them in.
-    const order = new Map(sp.map((s, n) => [s.id, n]));
-    setAgentOrder([...this.agentList].sort((a, b) => (order.get(a.space) ?? 0) - (order.get(b.space) ?? 0)).map((a) => a.address));
+    // agent.next / agent.prev follow the order the tree shows them in (spaces still loading: after).
+    const order = new Map(flatten(this.ordered(sp, ps)).map((r, n) => [r.w.id, n]));
+    setAgentOrder([...this.agentList].sort((a, b) => (order.get(a.space) ?? 1e9) - (order.get(b.space) ?? 1e9)).map((a) => a.address));
     // The app's machines changed, or the window is back in front: ask atc about them now.
     const msig = JSON.stringify(machines().map((m) => [m.name, m.layout]));
     const active = this.windowActive;

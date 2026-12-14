@@ -449,7 +449,15 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
   let account = st?.accounts?.find(a => a.tool === tool && a.id === st.active?.[tool]);
   if (account?.pending || !await valid(account)) account = { tool, id: "default" };
   const failed = new Map(), runId = randomUUID();
-  let launchArgs = args, launchCwd = process.cwd(), session = null, generation = 0, stopped = false, pendingNotice = null;
+  let launchCwd;
+  try { launchCwd = process.cwd(); } catch (error) {
+    // macOS privacy: the core (and so this terminal) may not read the folder (Documents, Desktop, ...).
+    if (error.code === "EPERM" && process.platform === "darwin") {
+      throw new Error(`macOS won't let Atrous read ${process.env.PWD || "this folder"}. In System Settings > Privacy & Security > Full Disk Access, turn on "Atrous Core", then open a new terminal.`);
+    }
+    throw error;
+  }
+  let launchArgs = args, session = null, generation = 0, stopped = false, pendingNotice = null;
   // ownLabel null: unknown. A launcher that was killed (its terminal came back after the core or
   // the computer restarted) can leave atrous.own-turn=idle behind, so the first poll writes it.
   let lastRun, gateway, peer = null, ownLabel = null;
@@ -468,8 +476,12 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
         console.log(`Atrous account: ${title(account)}`);
       }
       await label("atrous-account", `${tool}:${account.id}`);
+      // The main account runs exactly as without Atrous: its variable stays as the person left it
+      // (normally unset). Setting CLAUDE_CONFIG_DIR, even to ~/.claude, makes Claude Code on macOS
+      // look for its login under another Keychain entry, so it asks to log in again.
       // ATROUS_ACCOUNT: its agent team's panes (tmux.mjs) take the lead's account label.
-      const childEnv = { ...env, [VAR[tool]]: home, ATROUS_ACCOUNT: `${tool}:${account.id}` };
+      const childEnv = { ...env, ATROUS_ACCOUNT: `${tool}:${account.id}` };
+      if (account.id !== "default") childEnv[VAR[tool]] = home;
       const pinnedAuth = tool === "codex"
         ? env.OPENAI_API_KEY || env.CODEX_API_KEY || env.CODEX_ACCESS_TOKEN
         : CLAUDE_OVERRIDES.some(key => env[key]);
