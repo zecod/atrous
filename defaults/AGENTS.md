@@ -93,7 +93,7 @@ first frame or during GPU recovery it reports an error instead of a PNG.
 | `programs.json` | how programs show (name, icon, tile), on top of the built-in table | live |
 | `icons/` | the shipped program icons | written by Atrous (put your own elsewhere) |
 | `frame/` | the app's own screens (What's new, the command palette, feedback) | rewritten by Atrous on every start: don't edit, it won't stick |
-| `accounts/` | Fedra's account launchers (`claude`, `codex` `.ps1`/`.sh`, `launch`, `login`, `profile.mjs`, `handoff.mjs`, `claude-gateway.mjs`, `tmux.mjs`); `state.json` and the account folders are the person's; `usage.json` is a credential-free quota snapshot | launchers rewritten by Atrous on start |
+| `accounts/` | Fedra's account launchers (`claude`, `codex` `.ps1`/`.sh`, `launch`, `login`, `profile.mjs`, `handoff.mjs`, `account-gateway.mjs`, `team-gateway.mjs`, `claude-gateway.mjs`, `codex-gateway.mjs`, `tmux.mjs`); `state.json` and the account folders are the person's; `usage.json` is a credential-free quota snapshot | launchers rewritten by Atrous on start |
 | `bin/` | `tmux` (Claude Code agent teams' teammates as panes, see Accounts) and `tmux.json` | written by Atrous on start |
 | `skills/<name>/` | agent skills Atrous ships (`atrous-agents`: talk to another agent by its Atrous ID: `SendMessage` to a Claude Code's `atrous.peer` name, else `atc send`/`wait`/`read`), for agents inside Atrous only: a Claude Code the account launchers start gets them as a plugin for that session (`--plugin-dir data/claude-plugin`, never `~/.claude/skills`); Codex, which can't take one per launch, through a link in `~/.codex/skills`, and each skill says it's for Atrous only (shared `<name>.link: false` turns one off for both). `atrous-browser` (driving the Browser panel) is retired: no agent gets it, its old links are removed, and agents test web pages with Playwright | rewritten by Atrous on start |
 | `view.json` | this screen's selected space/tab/pane, zoom, settled tabs, recent spaces and seen attention | written by Atrous |
@@ -200,26 +200,32 @@ the highlighted line shows where it will land.
 
 ## Accounts
 
-Interactive Claude Code 2.1.318+ launched through Atrous with two linked accounts and a
-usable launch login can use a loopback gateway. A manual selection can take effect on the
-next request. With automatic switching and "Switch accounts in running agents" enabled, a
-fresh quota check at the threshold can move the next request to another linked account with
-room. A confirmed plan-quota rejection can retry once before streaming. The CLI and its
-conversation stay open. Each account with a valid token is checked every five minutes.
-Claude retains its launch profile and manages its login renewal. Agent-team launches use
-the saved-conversation handoff described below.
+Settings > Accounts selects the account for new agents. Interactive Codex and Claude Code
+(2.1.318+) sessions launched through Atrous with two linked accounts can use a loopback
+gateway. Codex uses a temporary Responses provider with HTTP streaming and a file-based
+ChatGPT login. The launcher pairs each access token with its ChatGPT workspace ID.
+The CLI retains its launch profile and manages its login renewal. Account selection applies
+to model requests. The CLI's own login display and other services can still show the launch
+account. API keys, custom providers and noninteractive commands use their existing settings.
 
-Settings > Accounts picks the default for new Claude Code and Codex agents. Automatic
-switching at the configured warning threshold changes that default. With "Resume running
-agents after a quota limit" enabled (`accounts/state.json` `auto.resume`, default true),
-interactive agents started through these launchers can also continue their exact saved
-conversation on another linked account after a confirmed quota error. The warning threshold
-never interrupts a running agent. Both `auto.enabled` and `auto.resume` must be enabled.
-Claude Code requires 2.1.318 or newer. Existing processes started by older launchers,
-noninteractive commands, remote/background sessions, API-key/provider overrides and
-unsupported CLI options retain their existing behavior. Manual exits never restart.
+Codex subagents, Claude in-process agents and Claude teammates in Atrous panes share
+their lead's gateway. A switch applies to the team's next requests across models,
+including requests from existing workers. Streams already underway finish on the
+original account. A worker's quota rejection can switch the whole team. Claude teams
+using an external tmux session keep their existing launch behavior.
 
-A handoff goes where the usage card would switch: a logged-in account with room by its latest
+A manual account selection can take effect on the next request. If you select an account
+after a usage warning, that warning won't switch you back on the next check. A new
+threshold crossing or a hard limit can still trigger a switch. With automatic switching
+and "Switch accounts in running agents" enabled (`auto.enabled` and `auto.resume`), reaching
+the threshold moves the next request to a linked account with verified room. A confirmed
+quota rejection can retry once before streaming. The conversation stays open. Fedra checks
+usage every five minutes for accounts with valid tokens and honors provider backoff.
+
+Eligible launches without the gateway can use saved-conversation handoff after a confirmed
+quota error when both switches are enabled. Manual exits never trigger a handoff.
+
+A saved-conversation handoff picks a logged-in account with room by its latest
 quota check (fresh checks first, then older ones: an idle account can't be checked until its
 token is renewed; a window that reset since counts as empty), else one not checked yet. It
 preserves the launch permissions and options and resumes the exact session ID only once the
@@ -254,9 +260,9 @@ as a pane of the lead's tab: the lead on the left, teammates stacked on the righ
 (`tab.arrange` `left-and-stack`, when the tab holds only them). Teammate terminals carry
 `atrous.lead` (the lead's address), `atrous.teammate` (its name), `atrous.color` (Claude Code's
 color for it: red, blue, green, yellow, purple, orange, pink, cyan) and the lead's
-`atrous-account` (they run in the lead's account folder; Settings > Accounts counts them on that
-account; the launcher passes it to the lead as `ATROUS_ACCOUNT`); Fedra's pane header and
-sidebar show them in that color, under their lead. Claude Code counts such teammates (and
+`atrous-account`. Teammates keep the lead's launch folder while their account labels
+follow the gateway's current selection. Fedra's pane header and sidebar show them in
+that color, under their lead. Claude Code counts such teammates (and
 subagents in the background) as its own work, so it would report `working` while they run: the
 launcher labels it `atrous.own-turn=idle` once its own turn is over (its transcript), and Atrous
 shows it idle (docs/labels.md). A lead rings "finished" once its own turn ends with its whole team

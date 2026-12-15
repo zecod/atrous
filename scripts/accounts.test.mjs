@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { spawn, spawnSync } from "node:child_process";
 import { binding, chooseAccount, quotaMessage, codexRecord, claudeRecord, claudeQuotaRecord, resumeArgs, CONTINUE, FRESH_MS } from "../fedra/home/accounts/handoff.mjs";
 import { supervise, codexSession, invocation, exactResume, claudeModel, pruneRuns } from "../fedra/home/accounts/launch.mjs";
+import { codexGateway, codexLogin, codexOverrides } from "../fedra/home/accounts/codex-gateway.mjs";
 import { claudeGateway } from "../fedra/home/accounts/claude-gateway.mjs";
 const id = "019a0000-0000-7000-8000-000000000001";
 const now = Date.now();
@@ -186,6 +187,54 @@ test("the usage snapshot the launchers read follows every pass, not only the fir
   const card = await fs.readFile(new URL("../fedra/home/mods/usage-card/main.js", import.meta.url), "utf8");
   assert.doesNotMatch(card, /writeTextFile\([^\n]*usage\.json/);
   assert.match(card, /saveUsageSnapshot\(/);
+});
+
+test("the sidebar publishes the same warning time across five-minute checks until usage recovers", async () => {
+  const files = new Map(), core = await accountsCore(files);
+  const source = await fs.readFile(new URL("../fedra/home/mods/usage-card/main.js", import.meta.url), "utf8");
+  const body = source.replace(/^import .*;\r?\n/gm, "").replace("export default class", "class");
+  const account = { tool: "claude", id: "default" };
+  const st = { accounts: [account], active: { claude: "default" }, auto: { enabled: true, threshold: 95 } };
+  let time = now, pct = 95, checks = 0, sharedUsage, task, selected;
+  const host = {
+    View: class {}, Date: class extends Date { static now() { return time; } },
+    TOOL_KEYS: ["claude"], accountsOf: core.accountsOf, activeOf: core.activeOf, homeOf: core.homeOf,
+    keyOf: core.keyOf, beforeFetch: core.beforeFetch, saveUsageSnapshot: core.saveUsageSnapshot, binding: core.binding,
+    readState: async () => ({ st }), currentState: () => st, publish() {}, readTextFile: async () => "{}",
+    setActive: async (_, id) => { selected = id; }, displayName: core.displayName, limitName: core.limitName,
+    shared: () => sharedUsage, setShared: (_, value) => { sharedUsage = value; },
+    readLogin: async () => ({ state: "in", fresh: true, creds: { accessToken: "fixture" } }), readEmail: async () => null,
+    fetch: async () => { checks++; return Response.json({ five_hour: { utilization: pct } }); },
+  };
+  const Card = new Function(...Object.keys(host), `${body}\nreturn UsageCard;`)(...Object.values(host));
+  const card = new Card();
+  Object.assign(card, { seen: {}, models: {}, lead: async () => true, fit() {}, redraw() {} });
+  const pass = async () => {
+    card.pass({ spawn(fn) { task = fn(); } }, {});
+    await task;
+    return JSON.parse(files.get(`${HOME}/accounts/usage.json`))["claude:default"];
+  };
+  assert.equal((await pass()).overSince, now);
+  time += 299_999;
+  await pass();
+  assert.equal(checks, 1);
+  time++; pct = 97;
+  const updated = await pass();
+  assert.equal(checks, 2);
+  assert.equal(updated.at, time);
+  assert.equal(updated.overSince, now);
+  time += 300_000; pct = 10;
+  assert.equal((await pass()).overSince, undefined);
+  time += 300_000; pct = 96;
+  assert.equal((await pass()).overSince, time);
+  st.accounts.push({ tool: "claude", id: "other" });
+  st.picked = { claude: { id: "default", by: "user", at: time + 1 } };
+  const usage = { ...sharedUsage, "claude:other": { ...entry(5), at: time } };
+  await card.autoSwitch(st, usage, card.seen);
+  assert.equal(selected, undefined);
+  usage["claude:default"] = { ...entry(100), at: time };
+  await card.autoSwitch(st, usage, card.seen);
+  assert.equal(selected, "other");
 });
 
 test("a reconnected account's numbers are asked at once, and only a new login ends a sign-in", async () => {
@@ -427,50 +476,166 @@ for (const tool of ["codex", "claude"]) {
   test(`${tool}: the terminal comes back after a reboot on its exact conversation`, { timeout: 15_000 }, t => fixture(t, tool, "relabel"));
 }
 
-test("Claude switches on the next request while keeping one CLI and its profile", { timeout: 15_000 }, async t => {
+for (const tool of ["claude", "codex"]) test(`${tool} switches on the next request while keeping one CLI and its profile`, { timeout: 15_000 }, async t => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-gateway-"));
   t.after(() => fs.rm(root, { recursive: true, force: true }));
+  // The desktop installs this helper even when there are no agent teams.
+  await fs.mkdir(path.join(root, "bin"));
+  await fs.writeFile(path.join(root, "bin", process.platform === "win32" ? "tmux.exe" : "tmux"), "");
   const accounts = path.join(root, "accounts");
-  const linked = ["paid", "free"].map(id => ({ tool: "claude", id, dir: path.join(accounts, id) }));
+  const linked = ["paid", "free"].map(id => ({ tool, id, dir: path.join(accounts, id) }));
   for (const account of linked) {
     await fs.mkdir(account.dir, { recursive: true });
     await fs.writeFile(path.join(account.dir, ".atrous-account.json"), "{}");
-    await fs.writeFile(path.join(account.dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: `${account.id}-fixture` } }));
+    if (tool === "codex") {
+      const tokens = { access_token: `${account.id}-fixture`, account_id: `${account.id}-id` };
+      await fs.writeFile(path.join(account.dir, "auth.json"), JSON.stringify({ auth_mode: "chatgpt", tokens }));
+    } else await fs.writeFile(path.join(account.dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: `${account.id}-fixture` } }));
   }
   await fs.writeFile(path.join(accounts, "profile.mjs"), "");
-  await fs.writeFile(path.join(accounts, "state.json"), JSON.stringify({ active: { claude: "paid" }, auto: { enabled: true, resume: true, threshold: 95 }, accounts: linked }));
-  await fs.writeFile(path.join(accounts, "usage.json"), JSON.stringify({ "claude:paid": entry(90), "claude:free": entry(10) }));
+  await fs.writeFile(path.join(accounts, "state.json"), JSON.stringify({ active: { [tool]: "paid" }, auto: { enabled: true, resume: true, threshold: 95 }, accounts: linked }));
+  await fs.writeFile(path.join(accounts, "usage.json"), JSON.stringify({ [`${tool}:paid`]: entry(90), [`${tool}:free`]: entry(10) }));
   const routed = [];
   const labels = [];
   const code = await supervise({
-    tool: "claude", args: [], accounts, interactive: true,
-    env: { ...process.env, FIXTURE_MODE: "gateway", FIXTURE_TOOL: "claude", FIXTURE_ROOT: root, ATC_TERMINAL_ID: "fixture:1" },
+    tool, args: tool === "claude" ? ["--dangerously-skip-permissions"] : [], accounts, interactive: true,
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, FIXTURE_MODE: "gateway", FIXTURE_TOOL: tool, FIXTURE_ROOT: root, ATC_TERMINAL_ID: "fixture:1" },
     executor: { command: process.execPath, prefix: [fileURLToPath(new URL("./fixtures/account-agent.mjs", import.meta.url))] },
     control: async args => {
       if (args[0] !== "get") { assert.equal(args[0], "label"); labels.push(args[2]); }
       return { code: 0 };
     },
     fetchUpstream: async (url, options) => {
-      assert.equal(url, "https://api.anthropic.com/v1/messages?beta=true");
+      if (tool === "codex") {
+        assert.equal(url, "https://chatgpt.com/backend-api/codex/responses");
+        assert.equal(options.headers.get("chatgpt-account-id"), routed.length ? "free-id" : "paid-id");
+      } else {
+        assert.equal(url, "https://api.anthropic.com/v1/messages?beta=true");
+        assert.equal(options.headers.get("anthropic-beta"), "test-beta,oauth-2025-04-20");
+      }
       assert.equal(options.headers.get("x-atrous-gateway"), null);
-      assert.equal(options.headers.get("anthropic-beta"), "test-beta,oauth-2025-04-20");
-      assert.deepEqual(JSON.parse(options.body), { model: "claude-sonnet", stream: true });
+      assert.deepEqual(JSON.parse(options.body), { model: tool === "codex" ? "gpt-5.4" : "claude-sonnet", stream: true });
       routed.push(options.headers.get("authorization"));
       return new Response("data: streaming\n\n", { headers: { "content-type": "text/event-stream" } });
     },
   });
   assert.equal(code, 0);
   assert.deepEqual(routed, ["Bearer paid-fixture", "Bearer free-fixture"]);
-  assert.ok(labels.includes("atrous-account=claude:free"));
+  assert.ok(labels.includes(`atrous-account=${tool}:free`));
   assert.ok(labels.some(label => label?.includes('"phase":"routed"')));
   const rows = (await fs.readFile(path.join(root, "runs.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
   assert.deepEqual(rows.map(row => row.type), ["start", "reply", "reply", "exit"]);
+  if (tool === "claude") assert.deepEqual(rows[0].args.slice(0, 2), ["--teammate-mode", "tmux"]);
   assert.equal(rows[0].home, linked[0].dir);
   assert.equal(rows[3].home, linked[0].dir);
   for (const reply of rows.slice(1, 3)) {
     assert.equal(reply.status, 200);
     assert.equal(reply.text, "data: streaming\n\n");
   }
+});
+
+test("Claude routes managed panes and in-process teams while respecting external teams and providers", { timeout: 20_000 }, async t => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-gateway-modes-"));
+  t.after(() => fs.rm(root, { recursive: true, force: true }));
+  const accounts = path.join(root, "accounts"), home = path.join(root, "profile");
+  await fs.mkdir(home);
+  await fs.mkdir(accounts);
+  await fs.writeFile(path.join(home, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "fixture" } }));
+  const linked = ["default", "other"].map(id => ({ tool: "claude", id }));
+  await fs.writeFile(path.join(accounts, "state.json"), JSON.stringify({ active: { claude: "default" }, accounts: linked }));
+  const teams = { CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "1" };
+  for (const [env, settings, expected, args = [], shim = false] of [
+    [teams, {}, false],
+    [{}, { env: teams }, false],
+    [{}, { env: { ANTHROPIC_BASE_URL: "https://example.org" } }, false],
+    [{ CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS: "0" }, {}, true],
+    [teams, { teammateMode: "in-process" }, true],
+    [teams, {}, true, ["--teammate-mode", "in-process"]],
+    [teams, {}, true, ["--teammate-mode=in-process"]],
+    [teams, {}, true, [], true],
+    [{}, { env: teams }, true, [], true],
+    [teams, { teammateMode: "tmux" }, false, [], true],
+    [teams, { env: { ANTHROPIC_API_KEY: "fixture" } }, false, [], true],
+  ]) {
+    if (shim) {
+      await fs.mkdir(path.join(root, "bin"), { recursive: true });
+      await fs.writeFile(path.join(root, "bin", process.platform === "win32" ? "tmux.exe" : "tmux"), "");
+    }
+    await fs.writeFile(path.join(home, "settings.json"), JSON.stringify(settings));
+    const code = await supervise({
+      tool: "claude", args, accounts, interactive: true, control: async () => ({ code: 0 }),
+      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, FIXTURE_MODE: "inspect", FIXTURE_TOOL: "claude",
+        FIXTURE_ROOT: root, ATC_TERMINAL_ID: "fixture:1", CLAUDE_CONFIG_DIR: home, ...env },
+      executor: { command: process.execPath, prefix: [fileURLToPath(new URL("./fixtures/account-agent.mjs", import.meta.url))] },
+    });
+    assert.equal(code, 0);
+    const rows = (await fs.readFile(path.join(root, "runs.jsonl"), "utf8")).trim().split("\n").map(JSON.parse);
+    assert.equal(rows.at(-1).gateway, expected);
+    assert.equal(rows.at(-1).teamGateway, shim && expected);
+  }
+});
+
+test("Claude gateway preserves an open stream and a manual pick above the warning threshold", { timeout: 10_000 }, async t => {
+  const accounts = ["paid", "free"].map(id => ({ tool: "claude", id }));
+  const st = { accounts, active: { claude: "paid" }, auto: { enabled: true, resume: true, threshold: 95 } };
+  const usage = { "claude:paid": entry(90), "claude:free": entry(96) };
+  const calls = [];
+  let stream;
+  const gateway = await claudeGateway({
+    initial: accounts[0], state: async () => st, usage: async () => usage,
+    token: async account => account.id, switched: async () => {},
+    fetchUpstream: async (_url, { headers }) => {
+      calls.push(headers.get("authorization"));
+      if (calls.length > 1) return new Response("ok");
+      return new Response(new ReadableStream({
+        start(controller) { stream = controller; stream.enqueue(Buffer.from("data: first\n\n")); },
+      }), { headers: { "content-type": "text/event-stream" } });
+    },
+  });
+  t.after(() => gateway.close());
+  const [name, value] = gateway.env.ANTHROPIC_CUSTOM_HEADERS.split(": ");
+  const post = () => fetch(gateway.env.ANTHROPIC_BASE_URL + "/v1/messages", { method: "POST", headers: { [name]: value }, body: "{}" });
+  const reader = (await post()).body.getReader();
+  assert.equal(Buffer.from((await reader.read()).value).toString(), "data: first\n\n");
+  st.active.claude = "free";
+  st.picked = { claude: { by: "user", id: "free", at: now + 1 } };
+  assert.equal(await (await post()).text(), "ok");
+  usage["claude:free"] = { ...entry(97), at: now + 2, overSince: now };
+  assert.equal(await (await post()).text(), "ok");
+  stream.enqueue(Buffer.from("data: last\n\n"));
+  stream.close();
+  assert.equal(Buffer.from((await reader.read()).value).toString(), "data: last\n\n");
+  assert.equal((await reader.read()).done, true);
+  assert.deepEqual(calls, ["Bearer paid", "Bearer free", "Bearer free"]);
+  // A new crossing after the selection can switch again.
+  usage["claude:free"] = { ...entry(95), at: now + 3 };
+  assert.equal(await (await post()).text(), "ok");
+  assert.equal(calls.at(-1), "Bearer paid");
+});
+
+test("Claude never replays a rejected request after live switching is disabled", async t => {
+  const accounts = ["paid", "free"].map(id => ({ tool: "claude", id }));
+  const st = { accounts, active: { claude: "paid" }, auto: { enabled: true, resume: true } };
+  const calls = [];
+  const gateway = await claudeGateway({
+    initial: accounts[0], state: async () => st, usage: async () => ({ "claude:paid": entry(50), "claude:free": entry(10) }),
+    token: async account => account.id, switched: async () => {},
+    fetchUpstream: async (_url, { headers }) => {
+      calls.push(headers.get("authorization"));
+      if (calls.length > 1) return new Response("ok");
+      st.auto.resume = false;
+      st.active.claude = "free";
+      st.picked = { claude: { by: "user", id: "free", at: now } };
+      return new Response("quota", { status: 429, headers: { "anthropic-ratelimit-unified-status": "rejected" } });
+    },
+  });
+  t.after(() => gateway.close());
+  const [name, value] = gateway.env.ANTHROPIC_CUSTOM_HEADERS.split(": ");
+  const post = () => fetch(gateway.env.ANTHROPIC_BASE_URL + "/v1/messages", { method: "POST", headers: { [name]: value }, body: "{}" });
+  assert.equal((await post()).status, 429);
+  assert.deepEqual(calls, ["Bearer paid"]);
+  assert.equal(await (await post()).text(), "ok");
+  assert.deepEqual(calls, ["Bearer paid", "Bearer free"]);
 });
 
 test("Claude gateway authenticates loopback and retries only a confirmed quota rejection", async t => {
@@ -514,6 +679,98 @@ test("Claude gateway authenticates loopback and retries only a confirmed quota r
   assert.equal(response.status, 200);
   assert.equal(await response.text(), "ok");
   assert.deepEqual(calls, ["Bearer paid-fixture", "Bearer paid-fixture", "Bearer free-fixture"]);
+});
+
+for (const attempt of [1, 2]) test(`a late Codex subagent quota error on attempt ${attempt} respects a manual pick`, { timeout: 10000 }, async t => {
+  const accounts = ["a", "b", "c"].map(id => ({ tool: "codex", id }));
+  const st = { accounts, active: { codex: "a" }, auto: { enabled: true, resume: true } };
+  const calls = [];
+  let release, started;
+  const pending = new Promise(resolve => { release = resolve; });
+  const waiting = new Promise(resolve => { started = resolve; });
+  const gateway = await codexGateway({
+    initial: accounts[0], state: async () => st, usage: async () => ({ "codex:a": entry(5), "codex:b": entry(10), "codex:c": entry(20) }),
+    token: async a => ({ account_id: a.id, access_token: "fixture-" + a.id }), switched: async () => {},
+    fetchUpstream: async (_, { headers }) => {
+      const id = headers.get("chatgpt-account-id");
+      assert.equal(headers.get("authorization"), "Bearer fixture-" + id);
+      calls.push(id);
+      if (calls.length <= attempt) {
+        if (calls.length === attempt) {
+          started();
+          await pending;
+        }
+        return Response.json({ error: { type: "usage_limit_reached" } }, { status: 429 });
+      }
+      return new Response(id);
+    },
+  });
+  t.after(() => gateway.close());
+  const base = JSON.parse(gateway.args.find(value => value.startsWith("model_providers.atrous.base_url=")).split("=")[1]);
+  const post = (worker = false) => fetch(base + "/responses", {
+    method: "POST", headers: { "x-atrous-gateway": gateway.env.ATROUS_GATEWAY_TOKEN, ...(worker ? { "x-openai-subagent": "collab_spawn" } : {}) },
+    body: JSON.stringify({ model: worker ? "gpt-5.4-mini" : "gpt-5.4" }),
+  });
+  const old = post(true);
+  await waiting;
+  st.active.codex = "b";
+  st.picked = { codex: { by: "user", id: "b", at: Date.now() } };
+  assert.equal(await (await post()).text(), "b");
+  release();
+  assert.equal((await old).status, 429);
+  assert.equal(await (await post(true)).text(), "b");
+  assert.deepEqual(calls, attempt === 1 ? ["a", "b", "b"] : ["a", "b", "b", "b"]);
+});
+
+test("Codex skips expired logins and respects custom providers", async t => {
+  const home = await fs.mkdtemp(path.join(os.tmpdir(), "atrous-codex-"));
+  t.after(() => fs.rm(home, { recursive: true, force: true }));
+  const payload = Buffer.from(JSON.stringify({ exp: 1 })).toString("base64url");
+  await fs.writeFile(path.join(home, "auth.json"), JSON.stringify({ tokens: { account_id: "old", access_token: `test.${payload}.sample` } }));
+  assert.equal(await codexLogin(home), null);
+  assert.equal(await codexOverrides(home, home, ["-c", 'model_provider="custom"'], {}), true);
+  assert.equal(await codexOverrides(home, home, [], { OPENAI_BASE_URL: "https://example.com" }), true);
+  await fs.writeFile(path.join(home, "config.toml"), 'model_provider = "custom"');
+  assert.equal(await codexOverrides(home, home, [], {}), true);
+});
+
+test("Codex retries only a rejected quota with fresh room and honors manual picks", async t => {
+  const accounts = ["paid", "free"].map(id => ({ tool: "codex", id }));
+  const st = { accounts, active: { codex: "paid" }, auto: { enabled: true, resume: true, threshold: 95 } };
+  const usage = { "codex:paid": entry(90), "codex:free": { ...entry(5), stale: true } };
+  const calls = [];
+  let rejection = "rate_limit_exceeded";
+  const gateway = await codexGateway({
+    initial: accounts[0], state: async () => st, usage: async () => usage,
+    token: async account => ({ access_token: account.id, account_id: account.id + "-id" }),
+    switched: async () => {},
+    fetchUpstream: async (_url, { headers }) => {
+      const id = headers.get("chatgpt-account-id");
+      calls.push(id);
+      if (id === "paid-id" && rejection) return Response.json({ error: { type: rejection } }, { status: 429 });
+      return new Response("ok");
+    },
+  });
+  t.after(() => gateway.close());
+  const base = JSON.parse(gateway.args.find(value => value.startsWith("model_providers.atrous.base_url=")).split("=")[1]);
+  const post = () => fetch(base + "/responses", {
+    method: "POST", headers: { "x-atrous-gateway": gateway.env.ATROUS_GATEWAY_TOKEN }, body: "{}",
+  });
+  assert.equal((await post()).status, 429);
+  usage["codex:paid"] = entry(96);
+  rejection = null;
+  assert.equal(await (await post()).text(), "ok");
+  assert.deepEqual(calls, ["paid-id", "paid-id"]);
+  usage["codex:paid"] = entry(90);
+  usage["codex:free"].stale = false;
+  rejection = "usage_limit_reached";
+  assert.equal(await (await post()).text(), "ok");
+  assert.deepEqual(calls.slice(2), ["paid-id", "free-id"]);
+  st.auto.enabled = false;
+  st.picked = { codex: { by: "user", id: "paid", at: Date.now() } };
+  rejection = null;
+  assert.equal(await (await post()).text(), "ok");
+  assert.equal(calls.at(-1), "paid-id");
 });
 
 // macOS: Claude Code keys its Keychain login by CLAUDE_CONFIG_DIR, so the main account must run with the

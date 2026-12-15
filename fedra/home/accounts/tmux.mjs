@@ -28,6 +28,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { joinTeam, paneEnv } from "./team-gateway.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const HOME = path.dirname(HERE);
@@ -246,7 +247,8 @@ function commandLine(argv, { atrous = null, env = process.env, now = Date.now(),
   // Claude starts its swarm session with a narrowed environment: the lead (this Claude Code's
   // terminal), the core session, and the lead's account (the launcher's ATROUS_ACCOUNT, and its
   // config folder) are kept from the calls that have them (has-session comes first).
-  const lead0 = { lead: env.ATC_TERMINAL_ID, atcSession: env.ATC_SESSION ?? null, account: env.ATROUS_ACCOUNT ?? null, config: env.CLAUDE_CONFIG_DIR ?? null };
+  const lead0 = { lead: env.ATC_TERMINAL_ID, atcSession: env.ATC_SESSION ?? null, account: env.ATROUS_ACCOUNT ?? null,
+    config: env.CLAUDE_CONFIG_DIR ?? null, run: env.ATROUS_TEAM_RUN ?? null };
   if (env.ATC_TERMINAL_ID && Object.entries(lead0).some(([k, v]) => (state[k] ?? null) !== v)) {
     Object.assign(state, lead0);
     save(stateDir, server, state);
@@ -333,12 +335,20 @@ function commandLine(argv, { atrous = null, env = process.env, now = Date.now(),
       const p = state.panes[target];
       if (!p) return fail(`can't find pane: ${target}`);
       const line = respawnLine(rest);
-      try { teammateCommand(line); } catch (e) { return fail(e.message); }
-      // The line carries the provider settings Claude forwards (keys too): private, and gone
-      // as soon as the holder reads it.
+      let cmd;
+      try { cmd = teammateCommand(line); } catch (e) { return fail(e.message); }
+      const job = { at: now, config: state.config ?? null };
+      if (state.run) {
+        // Claude may copy the lead's headers into the command, or forward an
+        // empty base URL. The holder registers a separate key on the same gateway.
+        cmd.env = paneEnv(cmd.env);
+        Object.assign(job, { cmd, run: state.run, lead });
+      } else job.line = line;
+      // Outside the gateway Claude may forward provider keys. Keep the job
+      // private and remove it as soon as the holder reads it.
       fs.mkdirSync(stateDir, { recursive: true });
       const file = path.join(stateDir, `run-${p.terminal}.json`);
-      fs.writeFileSync(`${file}.tmp`, JSON.stringify({ line, at: now, config: state.config ?? null }), { mode: 0o600 });
+      fs.writeFileSync(`${file}.tmp`, JSON.stringify(job), { mode: 0o600 });
       replaceFile(`${file}.tmp`, file);
       return ok();
     }
@@ -457,10 +467,14 @@ async function hold() {
     try { job = JSON.parse(fs.readFileSync(file, "utf8")); } catch {}
     if (job) {
       try { fs.rmSync(file, { force: true }); } catch {}
-      let cmd;
-      try { cmd = teammateCommand(job.line); } catch (e) { console.error(`Couldn't start the teammate: ${e.message}`); return 1; }
+      let cmd, env, member;
+      try {
+        cmd = job.run ? job.cmd : teammateCommand(job.line);
+        env = teammateEnv(job, cmd);
+        if (job.run) member = await joinTeam(HOME, job, env);
+      } catch (e) { console.error(`Couldn't start the teammate: ${e.message}`); return 1; }
       return await new Promise((resolve) => {
-        const child = spawn(cmd.argv[0], cmd.argv.slice(1), { cwd: cmd.cwd ?? process.cwd(), env: teammateEnv(job, cmd), stdio: "inherit" });
+        const child = spawn(cmd.argv[0], cmd.argv.slice(1), { cwd: cmd.cwd ?? process.cwd(), env: member?.env ?? env, stdio: "inherit" });
         // A lead that ended without shutting its team down (it crashed, was killed, or its
         // terminal closed) leaves no one to talk to: the teammate ends too, and its pane closes.
         let lead = null;
@@ -470,7 +484,7 @@ async function hold() {
         }, 2000);
         child.on("error", (e) => { clearInterval(watch); console.error(`Couldn't start the teammate: ${e.message}`); resolve(1); });
         child.on("exit", (code) => { clearInterval(watch); resolve(code ?? 1); });
-      });
+      }).finally(() => member?.leave());
     }
     if (waited > 120_000) { console.error("Claude Code didn't send this teammate's command."); return 1; }
     await new Promise((r) => setTimeout(r, 100));
