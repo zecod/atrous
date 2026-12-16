@@ -13,6 +13,12 @@ export const CLAUDE_OVERRIDES = ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "A
   "CLAUDE_CODE_USE_VERTEX", "CLAUDE_CODE_USE_FOUNDRY", "CLAUDE_CODE_USE_ANTHROPIC_AWS",
   "CLAUDE_CODE_USE_MANTLE"];
 
+/** Whether an environment (the process's, or a settings file's "env") points Claude Code away from
+ * its own login. Claude Code reads CLAUDE_CODE_USE_* as on only for 1/true/yes/on: one set to 0 or
+ * "" (a settings file switching Bedrock off) uses the login, and its account still switches. */
+export const overridesClaude = env => CLAUDE_OVERRIDES.some(key => key.startsWith("CLAUDE_CODE_USE_")
+  ? /^(?:1|true|yes|on)$/i.test(String(env?.[key] ?? "").trim()) : Boolean(env?.[key]));
+
 // Neither the forwarded command nor the pane holder's own environment should
 // supply credentials or a competing provider for a routed teammate.
 export function paneEnv(env) {

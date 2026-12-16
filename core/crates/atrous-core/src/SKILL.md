@@ -16,6 +16,9 @@ variables. atc does not arrange windows; use `atrous --skill` for that.
   when you stop watching. `$ATC_TERMINAL_ID` is your own address. In `atc ls`,
   the `where` field shows the app space/tab name (e.g. `app / tab`) when a
   terminal has no explicit `name`.
+  In `atc get` JSON, `cwd` is the launch folder and `foreground.cwd` is the
+  current folder when known. On Linux, a local OSC 7 shell report can supply
+  the current folder when the OS denies the lookup.
 - **Sub-agent.** An agent you start is your child. Give it one clear job and
   a clear scope. Children end when you end.
 - **Talking.** You type into a terminal with `atc send`. A child answers you
@@ -29,7 +32,8 @@ variables. atc does not arrange windows; use `atrous --skill` for that.
   message to you, a program exiting, or a line you're waiting for. Never use
   sleep or polling loops.
 - **Machines.** Another computer you reach over SSH (`atc machine add`).
-  The same commands work there with `--on <machine>`.
+  The same commands work there with `--on <machine>`. If an SSH entry and a
+  network device share a name, use `atc machine rm --ssh <name>` to remove the SSH entry.
 
 ## Delegate work and collect it
 

@@ -9,6 +9,7 @@ import { binding, chooseAccount, quotaMessage, codexRecord, claudeRecord, claude
 import { supervise, codexSession, invocation, exactResume, claudeModel, pruneRuns } from "../fedra/home/accounts/launch.mjs";
 import { codexGateway, codexLogin, codexOverrides } from "../fedra/home/accounts/codex-gateway.mjs";
 import { claudeGateway } from "../fedra/home/accounts/claude-gateway.mjs";
+import { overridesClaude } from "../fedra/home/accounts/team-gateway.mjs";
 const id = "019a0000-0000-7000-8000-000000000001";
 const now = Date.now();
 const state = () => ({ active: { codex: "paid" }, auto: { enabled: true, resume: true, threshold: 95 }, accounts: ["paid", "free", "third"].map(id => ({ tool: "codex", id })) });
@@ -787,4 +788,14 @@ for (const tool of ["claude", "codex"]) test(`${tool}: the main account leaves i
   const code = await supervise({ tool, args: [], accounts, env, interactive: false, executor: { command: process.execPath, prefix: ["-e", script, "--"] }, control: async () => ({ code: 0 }) });
   assert.equal(code, 0);
   assert.equal(JSON.parse(await fs.readFile(out, "utf8")).value, null);
+});
+
+test("claude: a provider switched off in settings keeps the login, so its account still switches", () => {
+  // Claude Code reads CLAUDE_CODE_USE_* as on only for 1/true/yes/on (a settings.json with
+  // "CLAUDE_CODE_USE_BEDROCK": "0" uses the login); any API key, token or base URL is a choice.
+  for (const off of ["", "0", "false", "no", "off"]) assert.equal(overridesClaude({ CLAUDE_CODE_USE_BEDROCK: off }), false, off);
+  for (const on of ["1", "true", "YES", " on "]) assert.equal(overridesClaude({ CLAUDE_CODE_USE_VERTEX: on }), true, on);
+  assert.equal(overridesClaude({ ANTHROPIC_BASE_URL: "http://proxy" }), true);
+  assert.equal(overridesClaude({ ANTHROPIC_API_KEY: "" }), false);
+  assert.equal(overridesClaude(undefined), false);
 });
