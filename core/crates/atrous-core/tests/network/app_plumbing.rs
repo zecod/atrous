@@ -1,6 +1,6 @@
 use super::{HostedRelay, MockCloud, TestRuntime, exec_stdout, join_via_stdin, wait_connected};
 use crate::common::{Session, fake_ssh, framed::Framed, wait_until};
-use herdr_core::wire;
+use atrous_core::wire;
 use iroh::SecretKey;
 use serde_json::{Value, json};
 use std::io::{Read, Write};

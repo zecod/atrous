@@ -946,7 +946,7 @@ mod holder_discovery_tests {
 
     #[test]
     fn discovers_only_the_named_sessions_legacy_and_current_holders() -> io::Result<()> {
-        let stem = format!(r"\\.\pipe\herdr-test-{}", crate::platform::random_hex());
+        let stem = format!(r"\\.\pipe\atc-test-{}", crate::platform::random_hex());
         let legacy = PathBuf::from(format!("{stem}.holder.sock"));
         let prefix = format!("{stem}.holder.");
         let current = PathBuf::from(format!("{prefix}01234567.sock"));
