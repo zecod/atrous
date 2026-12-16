@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { binding, chooseAccount, claudeRecord, claudeQuotaRecord, codexRecord, quotaMessage, recovered, resumeArgs, UUID } from "./handoff.mjs";
 import { codexGateway, codexLogin, codexOverrides } from "./codex-gateway.mjs";
 import { claudeGateway, claudeOauth, freshClaudeToken } from "./claude-gateway.mjs";
-import { CLAUDE_OVERRIDES, teamGateway, withGateway } from "./team-gateway.mjs";
+import { overridesClaude, teamGateway, withGateway } from "./team-gateway.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SELF = fileURLToPath(import.meta.url);
@@ -20,7 +20,7 @@ const title = account => String(account.name || account.email || account.id).rep
 const readJson = async file => { try { return JSON.parse(await fs.readFile(file, "utf8")); } catch { return null; } };
 const exists = async file => { try { await fs.access(file); return true; } catch { return false; } };
 const overridesClaudeAuth = settings => settings?.apiKeyHelper || settings?.forceLoginMethod === "console" ||
-  CLAUDE_OVERRIDES.some(key => settings?.env?.[key]);
+  overridesClaude(settings?.env);
 const agentTeamsEnabled = env => /^(?:1|true|yes|on)$/i.test(env?.CLAUDE_CODE_EXPERIMENTAL_AGENT_TEAMS);
 
 export function invocation(tool, command, args, platform = process.platform) {
@@ -155,6 +155,15 @@ async function claudeSettings(args, dir, settings) {
   const file = path.join(dir, "claude-settings.json");
   await fs.writeFile(file, JSON.stringify(settings), { mode: 0o600 });
   return settingsArgs(args, file);
+}
+
+/** The state tmux.mjs keeps for a lead's team server (claude-swarm-<pid>), started with who the
+ * lead is. A file left by an earlier process with the same pid is replaced. */
+export async function seedTeam(dir, pid, lead) {
+  await fs.mkdir(dir, { recursive: true });
+  const file = path.join(dir, `claude-swarm-${pid}.json`);
+  await fs.writeFile(`${file}.${process.pid}.tmp`, JSON.stringify({ sessions: {}, panes: {}, ...lead }));
+  await fs.rename(`${file}.${process.pid}.tmp`, file);
 }
 
 /** `env` with `dir` first on its PATH (Windows names it Path, any case). */
@@ -482,7 +491,7 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
       if (account.id !== "default") childEnv[VAR[tool]] = home;
       const pinnedAuth = tool === "codex"
         ? env.OPENAI_API_KEY || env.CODEX_API_KEY || env.CODEX_ACCESS_TOKEN
-        : CLAUDE_OVERRIDES.some(key => env[key]);
+        : overridesClaude(env);
       // Interactive local account launches only; commands, API-key/provider runs, remote TUIs,
       // non-persistent sessions and custom options we cannot preserve are never restarted.
       let canMonitor = interactive && terminal && !pinnedAuth &&
@@ -573,6 +582,12 @@ export async function supervise({ tool, command, args, accounts = HERE, env = pr
       const runArgs = plugin ? ["--plugin-dir", plugin, ...(team?.args ?? inputArgs)] : team?.args ?? inputArgs;
       const running = start(exe, runArgs, runtime, launchCwd);
       lastRun = running;
+      // Its team's tmux server (claude-swarm-<its pid>) knows its lead from the start: Claude Code
+      // 2.1.346 calls tmux without this terminal's environment, which said who the lead was.
+      if (team && running.child.pid) await seedTeam(path.join(path.dirname(accounts), "data", "tmux"), running.child.pid, {
+        lead: terminal, atcSession: env.ATC_SESSION ?? null, account: runtime.ATROUS_ACCOUNT ?? null,
+        config: runtime.CLAUDE_CONFIG_DIR ?? null, run: runtime.ATROUS_TEAM_RUN ?? null,
+      }).catch(() => {});
       // Claude Code's own name for this session in its cross-session messaging (ListAgents,
       // SendMessage), from its live registry <config>/sessions/<pid>.json: the terminal's
       // atrous.peer label, so Atrous and other agents can reach it by that name. Followed

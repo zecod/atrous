@@ -215,6 +215,7 @@ export function realAtrous({ atcSession = null } = {}) {
       return reply;
     },
     ls() { return JSON.parse(run(bin, ["ls"]).out); },
+    get(address) { return JSON.parse(run(atc, ["get", address]).out); },
     status() { return JSON.parse(run(bin, ["status"]).out); },
     label(address, labels) {
       const pairs = Object.entries(labels).map(([k, v]) => `${k}=${v}`);
@@ -232,6 +233,38 @@ function tabOf(list, address) {
   return null;
 }
 
+/** The process that started process `pid` (null when unknown). */
+export function parentPid(pid, platform = process.platform) {
+  const r = platform === "win32"
+    ? spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", `(Get-CimInstance Win32_Process -Filter "ProcessId=${Number(pid)}").ParentProcessId`], { encoding: "utf8", windowsHide: true, timeout: 10000 })
+    : spawnSync("ps", ["-o", "ppid=", "-p", String(Number(pid))], { encoding: "utf8", timeout: 5000 });
+  const n = Number(String(r.stdout ?? "").trim());
+  return Number.isInteger(n) && n > 0 ? n : null;
+}
+
+/** A lead whose tmux calls came without its terminal's environment (Claude Code 2.1.346 runs
+ * every one with a narrowed one, so none said ATC_TERMINAL_ID, no pane opened, and Claude ran
+ * the teammates inside the lead instead): the terminal running that Claude Code, the pid in the
+ * server's name (claude-swarm-<pid>), or its launcher (its parent), as the core's foreground
+ * program; with the account that terminal says it runs on. null when no terminal does.
+ * `parentOf`: for tests. */
+export function findLead(server, atrous, { parentOf = parentPid, home = HOME } = {}) {
+  const m = /^claude-swarm-(\d+)$/.exec(server ?? "");
+  if (!m) return null;
+  const pids = new Set([Number(m[1])]);
+  try { const parent = parentOf(Number(m[1])); if (parent) pids.add(parent); } catch {}
+  const list = atrous.ls();
+  for (const s of list?.spaces ?? []) for (const t of s.tabs ?? []) for (const x of t.terminals ?? []) {
+    let info = null;
+    try { info = atrous.get(x.terminal); } catch { continue; }
+    if (!pids.has(Number(info?.foreground?.pid)) && !pids.has(Number(info?.pid))) continue;
+    const account = info?.labels?.["atrous-account"] ?? null;
+    const id = /^claude:(.+)$/.exec(account ?? "")?.[1];
+    return { lead: x.terminal, account, config: id && id !== "default" ? path.join(home, "accounts", "claude", id) : null };
+  }
+  return null;
+}
+
 // ---- the commands ----
 
 /** Runs one tmux command line. Returns { code, out, err }. `atrous`, `stateDir`: for tests. */
@@ -241,7 +274,7 @@ export function tmux(argv, options = {}) {
   return locked(options.stateDir ?? DIR, server, () => commandLine(argv, options));
 }
 
-function commandLine(argv, { atrous = null, env = process.env, now = Date.now(), stateDir = DIR } = {}) {
+function commandLine(argv, { atrous = null, env = process.env, now = Date.now(), stateDir = DIR, findOptions = {} } = {}) {
   const { server, command, flags, opts, rest } = tmuxArgs(argv);
   const state = load(stateDir, server);
   // Claude starts its swarm session with a narrowed environment: the lead (this Claude Code's
@@ -254,6 +287,11 @@ function commandLine(argv, { atrous = null, env = process.env, now = Date.now(),
     save(stateDir, server, state);
   }
   atrous ??= realAtrous({ atcSession: state.atcSession });
+  if (!state.lead && ["new-session", "new-window", "split-window"].includes(command)) {
+    let found = null;
+    try { found = findLead(server, atrous, findOptions); } catch {}
+    if (found) { Object.assign(state, found); save(stateDir, server, state); }
+  }
   const lead = state.lead ?? null;
   const ok = (out = "") => ({ code: 0, out });
   const fail = (err) => ({ code: 1, err: `tmux (Atrous): ${err}\n` });
@@ -264,7 +302,7 @@ function commandLine(argv, { atrous = null, env = process.env, now = Date.now(),
 
   // A pane for a teammate: off the lead's (the first), else off the last one. Runs the holder.
   const newPane = (session, window) => {
-    if (!lead) throw new Error("this Claude Code doesn't run in an Atrous terminal (no ATC_TERMINAL_ID)");
+    if (!lead) throw new Error("no Atrous terminal runs this Claude Code (no ATC_TERMINAL_ID, and none shows its process)");
     const list = atrous.ls();
     const home = tabOf(list, lead);
     if (!home) throw new Error(`no pane shows ${lead}`);
@@ -452,6 +490,31 @@ export function teammateEnv(job, cmd, base = process.env) {
   return { ...base, ...(job?.config ? { CLAUDE_CONFIG_DIR: job.config } : {}), ...cmd.env };
 }
 
+/** The program to run for a teammate. Claude names its own executable, which a Claude Code update
+ * while the lead runs takes away: on Windows npm renames a running claude.exe to claude.exe.old.<n>,
+ * and the update may land in another npm folder. Every teammate then failed with "spawn …claude.exe
+ * ENOENT". A program that is gone: the same one on the teammate's PATH (`env`), by name or in an
+ * npm global folder's node_modules (Windows: <dir>/node_modules, else <dir>/../lib/node_modules).
+ * `platform`, `exists`: for tests. */
+export function programOf(exe, env = process.env, { platform = process.platform, exists = fs.existsSync } = {}) {
+  const p = platform === "win32" ? path.win32 : path.posix;
+  if (!exe || !p.isAbsolute(exe) || exists(exe)) return exe;
+  const name = p.basename(exe);
+  const norm = exe.replace(/\\/g, "/");
+  const at = norm.lastIndexOf("/node_modules/");
+  const pkg = at < 0 ? null : norm.slice(at + "/node_modules/".length);
+  const key = Object.keys(env).find((k) => k.toUpperCase() === "PATH");
+  for (const dir of String((key && env[key]) ?? "").split(p.delimiter)) {
+    if (!dir || !p.isAbsolute(dir)) continue;
+    const found = [
+      ...(pkg ? [p.join(dir, "node_modules", pkg), p.join(dir, "..", "lib", "node_modules", pkg)] : []),
+      p.join(dir, name),
+    ].find((c) => c !== exe && exists(c));
+    if (found) return found;
+  }
+  return exe;
+}
+
 // A teammate and what it started (its MCP servers, its shells).
 function endTree(child) {
   if (process.platform === "win32") spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { windowsHide: true });
@@ -473,8 +536,9 @@ async function hold() {
         env = teammateEnv(job, cmd);
         if (job.run) member = await joinTeam(HOME, job, env);
       } catch (e) { console.error(`Couldn't start the teammate: ${e.message}`); return 1; }
+      const exe = programOf(cmd.argv[0], member?.env ?? env);
       return await new Promise((resolve) => {
-        const child = spawn(cmd.argv[0], cmd.argv.slice(1), { cwd: cmd.cwd ?? process.cwd(), env: member?.env ?? env, stdio: "inherit" });
+        const child = spawn(exe, cmd.argv.slice(1), { cwd: cmd.cwd ?? process.cwd(), env: member?.env ?? env, stdio: "inherit" });
         // A lead that ended without shutting its team down (it crashed, was killed, or its
         // terminal closed) leaves no one to talk to: the teammate ends too, and its pane closes.
         let lead = null;
@@ -482,7 +546,12 @@ async function hold() {
           lead ??= leadOf(DIR, me);
           if (lead && !alive(lead)) { clearInterval(watch); endTree(child); }
         }, 2000);
-        child.on("error", (e) => { clearInterval(watch); console.error(`Couldn't start the teammate: ${e.message}`); resolve(1); });
+        child.on("error", (e) => {
+          clearInterval(watch);
+          console.error(`Couldn't start the teammate: ${e.message}`);
+          if (e.code === "ENOENT") console.error("Claude Code isn't there anymore (an update moved it?) and no claude was found on the PATH. Start the lead again.");
+          resolve(1);
+        });
         child.on("exit", (code) => { clearInterval(watch); resolve(code ?? 1); });
       }).finally(() => member?.leave());
     }

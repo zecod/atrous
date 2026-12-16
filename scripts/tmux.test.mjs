@@ -7,8 +7,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { shellWords, teammateCommand, teammateEnv, respawnLine, tmuxArgs, tmux, replaceFile, leadOf, alive } from "../fedra/home/accounts/tmux.mjs";
-import { teammatePanes, withPath, claudeTurn, ownTurn } from "../fedra/home/accounts/launch.mjs";
+import { shellWords, teammateCommand, teammateEnv, programOf, respawnLine, tmuxArgs, tmux, replaceFile, leadOf, alive } from "../fedra/home/accounts/tmux.mjs";
+import { teammatePanes, withPath, claudeTurn, ownTurn, seedTeam } from "../fedra/home/accounts/launch.mjs";
 import { claudeGateway } from "../fedra/home/accounts/claude-gateway.mjs";
 import { joinTeam, teamGateway } from "../fedra/home/accounts/team-gateway.mjs";
 
@@ -47,6 +47,25 @@ test("Claude Code 2.1.330's teammate command: `exec env`, inside a shell's -c on
   assert.equal(respawnLine(["/bin/sh", "-c", line]), line, "the shell's line, its quotes kept");
   assert.equal(respawnLine(["/usr/bin/zsh", "-c", line]), line);
   assert.equal(respawnLine([line]), line, "before 2.1.330: the line alone");
+});
+
+test("a teammate still starts after a Claude Code update took the lead's program away", () => {
+  // Windows: npm renamed the running claude.exe (claude.exe.old.<n>) and the update went to another
+  // npm folder (nvm's), earlier on the PATH.
+  const gone = "C:\\Users\\me\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe";
+  const nvm = "C:\\nvm4w\\nodejs\\node_modules\\@anthropic-ai\\claude-code\\bin\\claude.exe";
+  const win = (files) => ({ platform: "win32", exists: (f) => files.includes(f) });
+  const Path = "C:\\Windows;C:\\nvm4w\\nodejs;C:\\Users\\me\\AppData\\Roaming\\npm";
+  assert.equal(programOf(gone, { Path }, win([nvm])), nvm, "the npm package in a PATH folder");
+  assert.equal(programOf(gone, { Path }, win([gone, nvm])), gone, "a program that is there runs as it is");
+  // The native installer's claude.exe on the PATH, by name.
+  assert.equal(programOf(gone, { PATH: "C:\\Users\\me\\.local\\bin" }, win(["C:\\Users\\me\\.local\\bin\\claude.exe"])), "C:\\Users\\me\\.local\\bin\\claude.exe");
+  assert.equal(programOf(gone, { Path }, win([])), gone, "nothing found: the program as named (spawn says ENOENT)");
+  assert.equal(programOf("claude", { Path }, win([nvm])), "claude", "a bare name is left to the PATH");
+  // Elsewhere: npm's lib/node_modules beside the PATH's bin folder.
+  const posix = (files) => ({ platform: "linux", exists: (f) => files.includes(f) });
+  const lib = "/usr/local/lib/node_modules/@anthropic-ai/claude-code/cli.js";
+  assert.equal(programOf("/home/me/.npm-global/lib/node_modules/@anthropic-ai/claude-code/cli.js", { PATH: "/usr/local/bin:/usr/bin" }, posix([lib])), lib);
 });
 
 test("the state file is replaced even while Windows says another process has it open", () => {
@@ -286,6 +305,42 @@ test("commands Claude runs at once keep each other's changes", async () => {
   const state = JSON.parse(fs.readFileSync(path.join(stateDir, "s.json"), "utf8"));
   assert.deepEqual(Object.values(state.panes).map((p) => p.name).sort(), ["mate2", "mate3", "mate4", "mate5", "mate6", "mate7"]);
   assert.ok(!fs.existsSync(path.join(stateDir, "s.lock")), "the lock goes with the last command");
+  fs.rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("a lead whose tmux calls come without its environment is found by its process", () => {
+  // Claude Code 2.1.346 narrows the environment of every tmux call: no ATC_TERMINAL_ID anywhere.
+  // Its pid is in the server's name; the core shows its launcher (its parent) as t1's program.
+  const stateDir = scratch();
+  const atrous = fakeAtrous();
+  atrous.get = (t) => (t === "t1" ? { pid: 10, foreground: { pid: 4321, name: "node.exe" }, labels: { "atrous-account": "claude:abc" } } : { pid: 11, foreground: { pid: 99 } });
+  const findOptions = { parentOf: (pid) => (pid === 1234 ? 4321 : null), home: "/home/me/.config/atrous" };
+  const run = (server, argv) => tmux(["-L", server, ...argv], { atrous, env: {}, stateDir, findOptions });
+  assert.equal(run("claude-swarm-1234", ["has-session", "-t", "claude-swarm"]).code, 1);
+  const made = run("claude-swarm-1234", ["new-session", "-d", "-s", "claude-swarm", "-n", "swarm-view", "-P", "-F", "#{pane_id}"]);
+  assert.deepEqual(made, { code: 0, out: "%t2\n" });
+  const state = JSON.parse(fs.readFileSync(path.join(stateDir, "claude-swarm-1234.json"), "utf8"));
+  assert.equal(state.lead, "t1");
+  assert.equal(state.account, "claude:abc");
+  assert.equal(state.config, path.join("/home/me/.config/atrous", "accounts", "claude", "abc"), "the account's folder: teammates run there");
+  assert.equal(atrous.labels.t2["atrous.lead"], "t1");
+  assert.equal(atrous.labels.t2["atrous-account"], "claude:abc");
+  // A Claude Code that no terminal shows: no pane, as before.
+  const lost = run("claude-swarm-777", ["new-session", "-d", "-s", "claude-swarm", "-n", "swarm-view"]);
+  assert.equal(lost.code, 1);
+  assert.match(lost.err, /ATC_TERMINAL_ID/);
+  fs.rmSync(stateDir, { recursive: true, force: true });
+});
+
+test("the launcher tells its lead's team server who the lead is before Claude calls tmux", async () => {
+  const stateDir = scratch();
+  const atrous = fakeAtrous();
+  atrous.get = () => { throw new Error("no lookup needed"); };
+  await seedTeam(stateDir, 4242, { lead: "t1", atcSession: null, account: "claude:abc", config: "C:\\acc\\abc", run: null });
+  const made = tmux(["-L", "claude-swarm-4242", "new-session", "-d", "-s", "claude-swarm", "-n", "swarm-view", "-P", "-F", "#{pane_id}"],
+    { atrous, env: {}, stateDir, findOptions: { parentOf: () => { throw new Error("no lookup needed"); } } });
+  assert.deepEqual(made, { code: 0, out: "%t2\n" });
+  assert.equal(atrous.labels.t2["atrous-account"], "claude:abc");
   fs.rmSync(stateDir, { recursive: true, force: true });
 });
 
