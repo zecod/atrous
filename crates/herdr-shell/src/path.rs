@@ -274,7 +274,7 @@ impl Element for NativePath {
 }
 
 // HERDR: flowing paths (`PathBuilder.flow(speed)`), drawn by their root on a layer of
-// their own, like spinners (materialize.rs, `spin_layer`): a frame of motion rebuilds only
+// their own (materialize.rs, `build_view`): a frame of motion rebuilds only
 // the dashes, never the view (no script render, no materialize, no layout of the view).
 // They move while the window is in front; in the back the dashes stand still where they are and
 // nothing is scheduled. Frames come as often as the fastest flow moves one device pixel (where

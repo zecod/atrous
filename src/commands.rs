@@ -102,6 +102,7 @@ pub const COMMANDS: &[Command] = &[
     cmd("app.settings", &[opt("section")], "Open Settings, Fedra's my-settings (section: look, machines, alerts, updates, privacy, accounts, skills, usage, and keyboard on macOS)."),
     cmd("app.check_updates", &[], "Look for a newer Atrous (its core comes inside) now, even when automatic checks are off."),
     cmd("app.download_update", &[], "Download an available Atrous update and stage it for restart."),
+    cmd("app.test_notification", &[], "Send a test system notification now (macOS asks for permission the first time)."),
     cmd("app.reset", &[], "The escape hatch: set the shown layout and keys aside, back to the default screen."),
     cmd("app.theme", &[req("name")], "Use a theme (a preset or themes/<name>.json)."),
     cmd("app.zoom_in", &[], "Make everything bigger."),

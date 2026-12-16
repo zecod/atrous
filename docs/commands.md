@@ -587,6 +587,12 @@ Download an available Atrous update and stage it for restart.
 
 No arguments.
 
+## `app.test_notification`
+
+Send a test system notification now (macOS asks for permission the first time).
+
+No arguments.
+
 ## `app.reset`
 
 The escape hatch: set the shown layout and keys aside, back to the default screen.
